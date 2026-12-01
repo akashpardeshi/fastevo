@@ -121,5 +121,37 @@ class PrefixCache:
             del lm_logits
         return state[0].item()
 
+    # --- Document-at-a-time API (used by racing selection) -------------------------------------------
+    def begin(self):
+        self.entries = []
+
+    def _track_peak(self):
+        cache_bytes = sum(t.numel() * t.element_size() for e in self.entries if e is not None for t in e[0])
+        self.peak_cache_bytes = max(self.peak_cache_bytes, cache_bytes)
+
+    @torch.no_grad()
+    def build_one(self, input_ids: torch.Tensor, target_logits: List[torch.Tensor], i: int) -> float:
+        """Run the loaded reference config on document i, cache its block inputs, return its mean KL."""
+        torch.cuda.empty_cache()
+        hidden_states, layer_kwargs = self._layer0_inputs(input_ids.to(self.device))
+        store = [None] * self.num_layers
+        lm_logits = self._run(hidden_states, layer_kwargs, 0, store)
+        assert len(self.entries) == i
+        self.entries.append((store, layer_kwargs))
+        self._track_peak()
+        return kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0].item()
+
+    @torch.no_grad()
+    def kl_one(self, start: int, i: int, target_logits: List[torch.Tensor]) -> float:
+        """Mean KL of the loaded config on document i, starting the forward at block `start`."""
+        torch.cuda.empty_cache()
+        store, layer_kwargs = self.entries[i]
+        lm_logits = self._run(store[start], layer_kwargs, start)
+        return kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0].item()
+
+    def release(self, i: int):
+        """Free document i's cached activations once every candidate is done with it."""
+        self.entries[i] = None
+
     def num_tokens(self) -> int:
         return sum(store[0].shape[1] for store, _ in self.entries)

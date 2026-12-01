@@ -3,6 +3,7 @@ import random
 import os
 import copy
 import json
+import math
 import time
 import numpy as np
 from tqdm import trange
@@ -30,6 +31,7 @@ from src.model_utils import (
 )
 from src.metrics import compute_perplexity, compute_kl_div, FAST_TRANSFER
 from src.prefix_cache import PrefixCache, first_changed_block
+from src.racing import clearly_worse, weighted_kl
 
 # Search cost counters (FastEvo instrumentation). Only fitness evaluations made by
 # the search itself are counted; periodic test-set evaluation is excluded.
@@ -42,6 +44,11 @@ SEARCH_STATS = {
     "block_token_forwards": 0,
     "blocks_skipped": 0,
     "cache_build_passes": 0,
+    # racing (--race_z): offspring dropped early, final stages stopped early, documents scored / available
+    "race_dropped": 0,
+    "race_early_stops": 0,
+    "race_docs_seen": 0,
+    "race_docs_total": 0,
 }
 
 
@@ -121,6 +128,50 @@ def compute_fitness(model, data, fitness_fn, invert_fitness, target_logits: Opti
         return sign * compute_kl_div(model, data, target_logits)
 
 
+def race_selection(
+    model, layers, candidates, ref_idx, minibatch, targets, prefix_cache, drop_two_consecutive, z, min_docs
+):
+    """Racing final stage (see src/racing.py). Returns fitnesses; dropped offspring get +inf."""
+    num_layers = len(layers)
+    reference = candidates[ref_idx]
+    offspring = [i for i in range(len(candidates)) if i != ref_idx]
+    starts = {i: first_changed_block(candidates[i], reference, drop_two_consecutive) for i in offspring}
+    doc_kl = {i: [] for i in range(len(candidates))}
+    tokens = []
+    active = set(offspring)
+    prefix_cache.begin()
+    for d, input_ids in enumerate(minibatch):
+        if not active:
+            break
+        tok = input_ids.shape[1]
+        tokens.append(tok)
+        load_states(model, layers, reference, drop_two_consecutive)
+        doc_kl[ref_idx].append(prefix_cache.build_one(input_ids, targets, d))
+        SEARCH_STATS["tokens_forwarded"] += tok
+        SEARCH_STATS["block_token_forwards"] += tok * num_layers
+        for i in sorted(active):
+            load_states(model, layers, candidates[i], drop_two_consecutive)
+            doc_kl[i].append(prefix_cache.kl_one(starts[i], d, targets))
+            SEARCH_STATS["tokens_forwarded"] += tok
+            SEARCH_STATS["block_token_forwards"] += tok * (num_layers - starts[i])
+        prefix_cache.release(d)
+        for i in list(active):
+            if clearly_worse(doc_kl[i], doc_kl[ref_idx], tokens, z, min_docs):
+                active.discard(i)
+                SEARCH_STATS["race_dropped"] += 1
+    prefix_cache.clear()
+    SEARCH_STATS["candidate_evals"] += len(candidates)
+    SEARCH_STATS["blocks_skipped"] += sum(starts.values())
+    SEARCH_STATS["race_docs_seen"] += len(tokens)
+    SEARCH_STATS["race_docs_total"] += len(minibatch)
+    if not active and len(tokens) < len(minibatch):
+        SEARCH_STATS["race_early_stops"] += 1
+    fitnesses = [math.inf] * len(candidates)
+    for i in [ref_idx, *active]:
+        fitnesses[i] = weighted_kl(doc_kl[i], tokens)
+    return fitnesses
+
+
 def selection(
     model,
     layers,
@@ -135,6 +186,7 @@ def selection(
     prefix_cache: Optional[PrefixCache] = None,
     reference=None,
     detail_log=None,
+    race=None,
 ):
     calibration_minibatch = []
     minibatch_ids = []
@@ -159,6 +211,14 @@ def selection(
     if len(target_logits_minibatch) == 0:
         target_logits_minibatch = None
     num_layers = len(layers)
+    if race is not None and prefix_cache is not None and reference is not None and reference in candidates:
+        assert fitness_fn == "kl" and not invert_fitness and num_survive == 1, "racing: KL, minimization, 1 survivor"
+        fitnesses = race_selection(
+            model, layers, candidates, candidates.index(reference), calibration_minibatch,
+            target_logits_minibatch, prefix_cache, drop_two_consecutive, *race,
+        )
+        best_ids = np.argsort(fitnesses)[:num_survive]
+        return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
     if prefix_cache is not None and reference is not None:
         # Exact prefix caching: run the reference (current parent) once, start offspring at their first changed block.
         assert fitness_fn == "kl", "prefix cache implemented for KL fitness"
@@ -334,6 +394,14 @@ def parse_args():
         help="FastEvo: pinned target logits and no CPU-side copy when moving them to GPU (exact).",
     )
     parser.add_argument(
+        "--race_z",
+        type=float,
+        default=None,
+        help="FastEvo racing (inexact): in the final selection stage, drop an offspring once its paired KL gap "
+        "to the parent exceeds race_z standard errors. Requires --prefix_cache.",
+    )
+    parser.add_argument("--race_min_docs", type=int, default=4, help="Documents scored before racing may drop.")
+    parser.add_argument(
         "--log_selection_details",
         type=str,
         default=None,
@@ -455,6 +523,11 @@ def main():
     write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
 
     prefix_cache = PrefixCache(model) if args.prefix_cache else None
+    race = None
+    if args.race_z is not None:
+        assert args.prefix_cache, "--race_z requires --prefix_cache"
+        assert not args.log_selection_details, "--log_selection_details is for exact runs"
+        race = (args.race_z, args.race_min_docs)
     detail_file = None
     if args.log_selection_details:
         assert args.prefix_cache, "--log_selection_details requires --prefix_cache"
@@ -622,6 +695,7 @@ def main():
                 target_logits=target_logits,
                 prefix_cache=prefix_cache,
                 reference=reference,
+                race=race,
                 detail_log=(
                     (lambda rec, g=gen_id, st=stage: detail_file.write(json.dumps({"gen": g, "stage": st, **rec}) + "\n"))
                     if detail_file is not None
