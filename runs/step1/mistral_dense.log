@@ -1,0 +1,9 @@
+Repo card metadata block was not found. Setting CardData to empty.
+Loading WikiText2
+Loading C4
+----------
+Evaluation before compression.
+Test perplexities
+wikitext2: 4.82
+c4: 7.72
+----------
