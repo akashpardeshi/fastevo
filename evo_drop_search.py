@@ -134,6 +134,7 @@ def selection(
     target_logits: Optional[List[torch.Tensor]] = None,
     prefix_cache: Optional[PrefixCache] = None,
     reference=None,
+    detail_log=None,
 ):
     calibration_minibatch = []
     minibatch_ids = []
@@ -165,8 +166,11 @@ def selection(
         fitnesses = [None] * len(candidates)
         ref_idx = next((i for i, c in enumerate(candidates) if c == reference), None)
         load_states(model, layers, reference, drop_two_consecutive)
+        details = [None] * len(candidates)  # per-candidate chunk KLs (only if detail_log)
+        prefix_cache.record_chunks = detail_log is not None
         if ref_idx is not None:  # reference is a candidate (final stage): its full pass builds the cache
             fitnesses[ref_idx] = sign * prefix_cache.build(calibration_minibatch, target_logits_minibatch)
+            details[ref_idx] = {"start": None, "chunks": prefix_cache.last_chunks}
             SEARCH_STATS["tokens_forwarded"] += tokens_used
             SEARCH_STATS["candidate_evals"] += 1
         else:  # extra pass only to build the cache (overhead)
@@ -180,6 +184,7 @@ def selection(
             assert start is not None, "duplicate of reference among candidates"
             load_states(model, layers, candidate, drop_two_consecutive)
             fitnesses[i] = sign * prefix_cache.kl_from(start, target_logits_minibatch)
+            details[i] = {"start": start, "chunks": prefix_cache.last_chunks}
             SEARCH_STATS["tokens_forwarded"] += tokens_used
             SEARCH_STATS["candidate_evals"] += 1
             SEARCH_STATS["block_token_forwards"] += tokens_used * (num_layers - start)
@@ -196,6 +201,16 @@ def selection(
             SEARCH_STATS["block_token_forwards"] += tokens_used * num_layers
     # Keep only best
     best_ids = np.argsort(fitnesses)[:num_survive]
+    if detail_log is not None and prefix_cache is not None and reference is not None:
+        detail_log(
+            {
+                "num_tokens": num_tokens,
+                "ref_idx": ref_idx,
+                "fitness": [float(f) for f in fitnesses],
+                "survivors": [int(i) for i in best_ids],
+                "candidates": details,
+            }
+        )
     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
 
 
@@ -319,6 +334,12 @@ def parse_args():
         help="FastEvo: pinned target logits and no CPU-side copy when moving them to GPU (exact).",
     )
     parser.add_argument(
+        "--log_selection_details",
+        type=str,
+        default=None,
+        help="JSONL file with per-candidate, per-chunk KL of every selection stage (needs --prefix_cache).",
+    )
+    parser.add_argument(
         "--log_jsonl",
         type=str,
         default=None,
@@ -434,6 +455,10 @@ def main():
     write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
 
     prefix_cache = PrefixCache(model) if args.prefix_cache else None
+    detail_file = None
+    if args.log_selection_details:
+        assert args.prefix_cache, "--log_selection_details requires --prefix_cache"
+        detail_file = open(args.log_selection_details, "w")
 
     def memory_stats():
         stats = {"peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9}
@@ -597,6 +622,11 @@ def main():
                 target_logits=target_logits,
                 prefix_cache=prefix_cache,
                 reference=reference,
+                detail_log=(
+                    (lambda rec, g=gen_id, st=stage: detail_file.write(json.dumps({"gen": g, "stage": st, **rec}) + "\n"))
+                    if detail_file is not None
+                    else None
+                ),
             )
             stage_times.append(stage)
             STAGE_STATS[f"{stage}_time_s"] = STAGE_STATS.get(f"{stage}_time_s", 0.0) + time.perf_counter() - t_stage
@@ -619,6 +649,10 @@ def main():
                     f.write(line + "\n")
 
     final_search_time = time.perf_counter() - t_search_start - eval_time
+    # FastEvo fix: evaluate/save the selected configuration. Upstream relied on the parent being the last
+    # candidate loaded during selection, which is not true with the prefix cache (and is stale upstream
+    # whenever the parent changes in the final generation).
+    load_states(model, layers, population[0], args.drop_two_consecutive)
 
     if args.save_dir:
         os.makedirs(args.save_dir, exist_ok=True)
@@ -657,6 +691,8 @@ def main():
     )
     if log_file is not None:
         log_file.close()
+    if detail_file is not None:
+        detail_file.close()
 
 
 if __name__ == "__main__":

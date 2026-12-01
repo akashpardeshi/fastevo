@@ -40,6 +40,8 @@ class PrefixCache:
         self.device = next(model.parameters()).device
         self.entries = None  # per sequence: (list of block inputs, layer kwargs)
         self.peak_cache_bytes = 0
+        self.record_chunks = False  # if True, per-sequence lists of (chunk KL, tokens) go to last_chunks
+        self.last_chunks = None
 
     def clear(self):
         self.entries = None
@@ -79,6 +81,7 @@ class PrefixCache:
         If target_logits is given, also returns its KL fitness (computed exactly like compute_kl_div)."""
         self.entries = []
         state = (0, 0)
+        self.last_chunks = [] if self.record_chunks and target_logits is not None else None
         for i, input_ids in enumerate(minibatch):
             torch.cuda.empty_cache()
             hidden_states, layer_kwargs = self._layer0_inputs(input_ids.to(self.device))
@@ -86,7 +89,13 @@ class PrefixCache:
             lm_logits = self._run(hidden_states, layer_kwargs, 0, store)
             self.entries.append((store, layer_kwargs))
             if target_logits is not None:
-                state = kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state)
+                chunk_log = None
+                if self.last_chunks is not None:
+                    chunk_log = []
+                    self.last_chunks.append(chunk_log)
+                state = kl_accumulate(
+                    lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state, chunk_log
+                )
             del lm_logits
         cache_bytes = sum(t.numel() * t.element_size() for store, _ in self.entries for t in store)
         self.peak_cache_bytes = max(self.peak_cache_bytes, cache_bytes)
@@ -98,10 +107,17 @@ class PrefixCache:
         The caller guarantees blocks < start are identical to the configuration used in build()."""
         assert self.entries is not None, "build() must be called first"
         state = (0, 0)
+        self.last_chunks = [] if self.record_chunks else None
         for i, (store, layer_kwargs) in enumerate(self.entries):
             torch.cuda.empty_cache()
             lm_logits = self._run(store[start], layer_kwargs, start)
-            state = kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state)
+            chunk_log = None
+            if self.last_chunks is not None:
+                chunk_log = []
+                self.last_chunks.append(chunk_log)
+            state = kl_accumulate(
+                lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state, chunk_log
+            )
             del lm_logits
         return state[0].item()
 

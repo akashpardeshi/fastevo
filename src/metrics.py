@@ -49,10 +49,11 @@ def targets_to_device(target_logits, i, j, device):
     return torch.cat(target_logits[i:j]).to(device)
 
 
-def kl_accumulate(lm_logits, targets, state):
+def kl_accumulate(lm_logits, targets, state, chunk_log=None):
     """Fold one sequence's logits into the running KL estimate.
     state = (kl_div_running, tokens_processed). Shared by compute_kl_div and the prefix cache so both
-    paths execute identical ops (bitwise-equal fitness)."""
+    paths execute identical ops (bitwise-equal fitness).
+    chunk_log: optional list; (mean KL, num tokens) of each 1024-token chunk is appended (logging only)."""
     kl_div_running, tokens_processed = state
     # Don't predict last token (not required, can be removed)
     shift_logits = lm_logits[:, :-1, :].contiguous()
@@ -70,6 +71,8 @@ def kl_accumulate(lm_logits, targets, state):
             log_target=True,
             reduction="batchmean",
         )
+        if chunk_log is not None:
+            chunk_log.append((loss_batch.item(), j - i))
         # Calculate negative log likelihood
         a = shift_targets_batch.numel() / (tokens_processed + shift_targets_batch.numel())
         b = tokens_processed / (tokens_processed + shift_targets_batch.numel())

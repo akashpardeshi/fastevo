@@ -35,13 +35,17 @@ def main():
     print(header)
     print("-" * len(header))
     R = ref[n - 1]
+
+    def work(g):  # older logs predate block_token_forwards: every candidate ran all blocks
+        return g.get("block_token_forwards", g["tokens_forwarded"] * 32)
+
     for name, setup, gens in runs:
         same = all(a["parent"] == b["parent"] and a["train_fitness"] == b["train_fitness"] for a, b in zip(ref[:n], gens[:n]))
         G = gens[n - 1]
         print(
             f"{os.path.basename(name.rstrip('/')):28s} {str(same):>9s} {G['search_time_s']:9.1f} "
             f"{R['search_time_s'] / G['search_time_s']:7.2f}x {G.get('stage1_time_s', float('nan')):9.1f} "
-            f"{G.get('stage2_time_s', float('nan')):9.1f} {R['block_token_forwards'] / G['block_token_forwards']:6.2f}x "
+            f"{G.get('stage2_time_s', float('nan')):9.1f} {work(R) / work(G):6.2f}x "
             f"{G.get('peak_gpu_mem_gb', float('nan')):8.1f}"
         )
     print("\nwork x = reduction in (tokens x decoder blocks executed) vs reference; search time excludes test-set eval.")
