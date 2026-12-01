@@ -375,6 +375,11 @@ def selection(
                 "fitness": [float(f) for f in fitnesses],
                 "survivors": [int(i) for i in best_ids],
                 "candidates": details,
+                # dropped units per candidate as 0/1 strings over blocks (1 = dropped), for offline surrogate studies
+                "configs": [
+                    {"attn": "".join("1" if x else "0" for x in c["attn"]), "mlp": "".join("1" if x else "0" for x in c["mlp"])}
+                    for c in candidates
+                ],
             }
         )
     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
