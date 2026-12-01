@@ -2,6 +2,8 @@ import argparse
 import random
 import os
 import copy
+import json
+import time
 import numpy as np
 from tqdm import trange
 from typing import List, Optional
@@ -27,6 +29,10 @@ from src.model_utils import (
     restore_forward,
 )
 from src.metrics import compute_perplexity, compute_kl_div
+
+# Search cost counters (FastEvo instrumentation). Only fitness evaluations made by
+# the search itself are counted; periodic test-set evaluation is excluded.
+SEARCH_STATS = {"tokens_forwarded": 0, "candidate_evals": 0}
 
 
 def get_layer_drop_config(removed_state) -> List[str]:
@@ -144,6 +150,8 @@ def selection(
         load_states(model, layers, candidate, drop_two_consecutive)
         fitness = compute_fitness(model, calibration_minibatch, fitness_fn, invert_fitness, target_logits_minibatch)
         fitnesses.append(fitness)
+        SEARCH_STATS["tokens_forwarded"] += tokens_used
+        SEARCH_STATS["candidate_evals"] += 1
     # Keep only best
     best_ids = np.argsort(fitnesses)[:num_survive]
     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
@@ -258,6 +266,12 @@ def parse_args():
     # Save params
     parser.add_argument("--save_dir", type=str, help="Where to save sparse model.")
     parser.add_argument("--drop_config_dir", type=str, help="Where to save layer drop config.")
+    parser.add_argument(
+        "--log_jsonl",
+        type=str,
+        default=None,
+        help="Write one JSON record per generation (search time, tokens forwarded, fitness, eval ppl, parent).",
+    )
 
     args = parser.parse_args()
     return args
@@ -323,6 +337,17 @@ def main():
             )
         )
 
+    log_file = None
+    if args.log_jsonl:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log_jsonl)), exist_ok=True)
+        log_file = open(args.log_jsonl, "w")
+
+    def write_record(record):
+        if log_file is not None:
+            log_file.write(json.dumps(record) + "\n")
+            log_file.flush()
+
+    t_setup = time.perf_counter()
     target_logits = []
     if args.fitness_fn == "kl":
         # Compute target logits (calibration)
@@ -347,6 +372,14 @@ def main():
     legal_mask = get_legal_mask(
         args.legal_to_drop_path, total_blocks
     )  # mask of blocks that can be dropped (all blocks by default)
+
+    torch.cuda.synchronize()
+    setup_time = time.perf_counter() - t_setup  # one-time cost: target logits
+    write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
+
+    # search_time excludes periodic test-set evaluation (eval_time is tracked separately)
+    t_search_start = time.perf_counter()
+    eval_time = 0.0
 
     initial_population_candidates = (
         []
@@ -398,9 +431,11 @@ def main():
             print(f"Parent: attn: {[int(ele) for ele in parent['attn']]} mlp: {[int(ele) for ele in parent['mlp']]}")
 
         load_states(model, layers, population[0], args.drop_two_consecutive)
-        log_dict["train_fitness"] = train_fitnesses[0]
+        log_dict = {"train_fitness": train_fitnesses[0]}
+        search_time = time.perf_counter() - t_search_start - eval_time
         # Evaluate current search point
         if gen_id % args.eval_every == 0 and not args.no_eval:
+            t_eval = time.perf_counter()
             for eval_dataset_name, eval_dataset in zip(args.eval_datasets, eval_datasets):
                 ppl_eval = compute_perplexity(model, eval_dataset)
                 print(f"{eval_dataset_name}: {ppl_eval:.2f}")
@@ -409,6 +444,20 @@ def main():
             full_train_ppl = compute_perplexity(model, calibration_data)
             print(f"full train ppl: {full_train_ppl:.2e}")
             log_dict["full_train_ppl"] = full_train_ppl
+            eval_time += time.perf_counter() - t_eval
+
+        # Record state at the start of generation gen_id (= result after gen_id generations)
+        write_record(
+            {
+                "event": "generation",
+                "gen": gen_id,
+                "search_time_s": search_time,
+                "eval_time_s": eval_time,
+                **SEARCH_STATS,
+                **log_dict,
+                "parent": get_layer_drop_config(population[0]),
+            }
+        )
 
         if args.log_wandb:
             wandb.log(log_dict)
@@ -483,6 +532,8 @@ def main():
                 for line in layer_drop_config:
                     f.write(line + "\n")
 
+    final_search_time = time.perf_counter() - t_search_start - eval_time
+
     if args.save_dir:
         os.makedirs(args.save_dir, exist_ok=True)
         # Save model
@@ -507,6 +558,18 @@ def main():
     log_dict["full_train_ppl"] = full_train_ppl
     if args.log_wandb:
         wandb.log(log_dict)
+    write_record(
+        {
+            "event": "final",
+            "gen": args.generations,
+            "search_time_s": final_search_time,
+            **SEARCH_STATS,
+            **log_dict,
+            "parent": layer_drop_config,
+        }
+    )
+    if log_file is not None:
+        log_file.close()
 
 
 if __name__ == "__main__":

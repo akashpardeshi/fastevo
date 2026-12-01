@@ -1,0 +1,21 @@
+# FastEvo environment (tested on RTX 5090 / Blackwell, driver CUDA 13.2, Python 3.12).
+# The upstream pins (torch 2.4 + CUDA 12.1) do not support Blackwell (sm_120).
+# Install torch from the CUDA 12.8 index first:
+#   uv venv .venv --python 3.12 && source .venv/bin/activate
+#   uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+#   uv pip install -r requirements-fastevo.txt
+# Use --attn_implementation sdpa (flash-attn 2 is not installed).
+transformers==4.43.4   # kept at the upstream pin: layer-dropping code relies on its module internals
+tokenizers==0.19.1
+datasets==2.21.0
+accelerate==1.16.0
+safetensors==0.8.0
+sentencepiece==0.2.3
+protobuf==7.36.2
+numpy==2.5.5
+tqdm==4.70.1
+wandb==0.31.2
+huggingface-hub==0.36.2
+hf-transfer==0.1.9
+matplotlib==3.11.2
+pandas==3.1.2
