@@ -1,0 +1,109 @@
+"""Exact prefix caching for EvoPress fitness evaluation (FastEvo, Route 1).
+
+An offspring differs from its parent only at a few units, so every decoder block before the first
+changed one sees exactly the parent's activations. We run the parent once on a selection minibatch,
+store the input of every decoder block, and start each offspring's forward pass at its first changed
+block. The ops executed are the same as in a full forward, so fitness values are bitwise identical
+and the search follows the same trajectory.
+
+Supports the depth-pruning search (evo_drop_search.py): units are attention / MLP sub-blocks whose
+forward is swapped for a dummy. Blocks are the caching granularity.
+"""
+
+from typing import Dict, List, Optional
+
+import torch
+
+from src.metrics import kl_accumulate, targets_to_device
+from src.model_utils import get_layers
+
+
+class _StopForward(Exception):
+    pass
+
+
+def first_changed_block(candidate: Dict[str, List[bool]], reference: Dict[str, List[bool]], drop_two_consecutive: bool):
+    """Index of the first decoder block whose state differs from the reference (None if identical)."""
+    for i, (a_c, m_c, a_r, m_r) in enumerate(
+        zip(candidate["attn"], candidate["mlp"], reference["attn"], reference["mlp"])
+    ):
+        if a_c != a_r or m_c != m_r:
+            return 2 * i if drop_two_consecutive else i
+    return None
+
+
+class PrefixCache:
+    def __init__(self, model):
+        self.model = model
+        self.layers = get_layers(model)
+        self.num_layers = len(self.layers)
+        self.device = next(model.parameters()).device
+        self.entries = None  # per sequence: (list of block inputs, layer kwargs)
+        self.peak_cache_bytes = 0
+
+    def clear(self):
+        self.entries = None
+
+    @torch.no_grad()
+    def _layer0_inputs(self, input_ids: torch.Tensor):
+        """Embeddings and the exact kwargs the model passes to its decoder blocks."""
+        captured = {}
+
+        def hook(module, args, kwargs):
+            captured["hidden_states"] = args[0] if args else kwargs["hidden_states"]
+            captured["kwargs"] = {k: v for k, v in kwargs.items() if k != "hidden_states"}
+            raise _StopForward()
+
+        handle = self.layers[0].register_forward_pre_hook(hook, with_kwargs=True)
+        try:
+            self.model(input_ids)
+        except _StopForward:
+            pass
+        finally:
+            handle.remove()
+        return captured["hidden_states"], captured["kwargs"]
+
+    @torch.no_grad()
+    def _run(self, hidden_states, layer_kwargs, start: int, store: Optional[list] = None):
+        for k in range(start, self.num_layers):
+            if store is not None:
+                store[k] = hidden_states
+            hidden_states = self.layers[k](hidden_states, **layer_kwargs)[0]
+        # Same tail as MistralForCausalLM / LlamaForCausalLM.forward
+        hidden_states = self.model.model.norm(hidden_states)
+        return self.model.lm_head(hidden_states).float()
+
+    @torch.no_grad()
+    def build(self, minibatch: List[torch.Tensor], target_logits: Optional[List[torch.Tensor]] = None):
+        """Run the currently loaded (reference) configuration on the minibatch and cache block inputs.
+        If target_logits is given, also returns its KL fitness (computed exactly like compute_kl_div)."""
+        self.entries = []
+        state = (0, 0)
+        for i, input_ids in enumerate(minibatch):
+            torch.cuda.empty_cache()
+            hidden_states, layer_kwargs = self._layer0_inputs(input_ids.to(self.device))
+            store = [None] * self.num_layers
+            lm_logits = self._run(hidden_states, layer_kwargs, 0, store)
+            self.entries.append((store, layer_kwargs))
+            if target_logits is not None:
+                state = kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state)
+            del lm_logits
+        cache_bytes = sum(t.numel() * t.element_size() for store, _ in self.entries for t in store)
+        self.peak_cache_bytes = max(self.peak_cache_bytes, cache_bytes)
+        return state[0].item() if target_logits is not None else None
+
+    @torch.no_grad()
+    def kl_from(self, start: int, target_logits: List[torch.Tensor]) -> float:
+        """KL fitness of the currently loaded configuration, starting the forward at block `start`.
+        The caller guarantees blocks < start are identical to the configuration used in build()."""
+        assert self.entries is not None, "build() must be called first"
+        state = (0, 0)
+        for i, (store, layer_kwargs) in enumerate(self.entries):
+            torch.cuda.empty_cache()
+            lm_logits = self._run(store[start], layer_kwargs, start)
+            state = kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), state)
+            del lm_logits
+        return state[0].item()
+
+    def num_tokens(self) -> int:
+        return sum(store[0].shape[1] for store, _ in self.entries)

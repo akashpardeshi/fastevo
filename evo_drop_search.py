@@ -28,11 +28,21 @@ from src.model_utils import (
     dummy_initialize,
     restore_forward,
 )
-from src.metrics import compute_perplexity, compute_kl_div
+from src.metrics import compute_perplexity, compute_kl_div, FAST_TRANSFER
+from src.prefix_cache import PrefixCache, first_changed_block
 
 # Search cost counters (FastEvo instrumentation). Only fitness evaluations made by
 # the search itself are counted; periodic test-set evaluation is excluded.
-SEARCH_STATS = {"tokens_forwarded": 0, "candidate_evals": 0}
+#   block_token_forwards: sum over forward passes of tokens x decoder blocks actually executed
+#   blocks_skipped: decoder blocks skipped thanks to the prefix cache (summed over candidates)
+#   cache_build_passes: extra reference passes run only to fill the cache
+SEARCH_STATS = {
+    "tokens_forwarded": 0,
+    "candidate_evals": 0,
+    "block_token_forwards": 0,
+    "blocks_skipped": 0,
+    "cache_build_passes": 0,
+}
 
 
 def get_layer_drop_config(removed_state) -> List[str]:
@@ -122,6 +132,8 @@ def selection(
     invert_fitness: bool,
     fitness_fn: str = "ppl",
     target_logits: Optional[List[torch.Tensor]] = None,
+    prefix_cache: Optional[PrefixCache] = None,
+    reference=None,
 ):
     calibration_minibatch = []
     minibatch_ids = []
@@ -145,13 +157,43 @@ def selection(
 
     if len(target_logits_minibatch) == 0:
         target_logits_minibatch = None
-    fitnesses = []
-    for candidate in candidates:
-        load_states(model, layers, candidate, drop_two_consecutive)
-        fitness = compute_fitness(model, calibration_minibatch, fitness_fn, invert_fitness, target_logits_minibatch)
-        fitnesses.append(fitness)
-        SEARCH_STATS["tokens_forwarded"] += tokens_used
-        SEARCH_STATS["candidate_evals"] += 1
+    num_layers = len(layers)
+    if prefix_cache is not None and reference is not None:
+        # Exact prefix caching: run the reference (current parent) once, start offspring at their first changed block.
+        assert fitness_fn == "kl", "prefix cache implemented for KL fitness"
+        sign = -1 if invert_fitness else 1
+        fitnesses = [None] * len(candidates)
+        ref_idx = next((i for i, c in enumerate(candidates) if c == reference), None)
+        load_states(model, layers, reference, drop_two_consecutive)
+        if ref_idx is not None:  # reference is a candidate (final stage): its full pass builds the cache
+            fitnesses[ref_idx] = sign * prefix_cache.build(calibration_minibatch, target_logits_minibatch)
+            SEARCH_STATS["tokens_forwarded"] += tokens_used
+            SEARCH_STATS["candidate_evals"] += 1
+        else:  # extra pass only to build the cache (overhead)
+            prefix_cache.build(calibration_minibatch)
+            SEARCH_STATS["cache_build_passes"] += 1
+        SEARCH_STATS["block_token_forwards"] += tokens_used * num_layers
+        for i, candidate in enumerate(candidates):
+            if i == ref_idx:
+                continue
+            start = first_changed_block(candidate, reference, drop_two_consecutive)
+            assert start is not None, "duplicate of reference among candidates"
+            load_states(model, layers, candidate, drop_two_consecutive)
+            fitnesses[i] = sign * prefix_cache.kl_from(start, target_logits_minibatch)
+            SEARCH_STATS["tokens_forwarded"] += tokens_used
+            SEARCH_STATS["candidate_evals"] += 1
+            SEARCH_STATS["block_token_forwards"] += tokens_used * (num_layers - start)
+            SEARCH_STATS["blocks_skipped"] += start
+        prefix_cache.clear()
+    else:
+        fitnesses = []
+        for candidate in candidates:
+            load_states(model, layers, candidate, drop_two_consecutive)
+            fitness = compute_fitness(model, calibration_minibatch, fitness_fn, invert_fitness, target_logits_minibatch)
+            fitnesses.append(fitness)
+            SEARCH_STATS["tokens_forwarded"] += tokens_used
+            SEARCH_STATS["candidate_evals"] += 1
+            SEARCH_STATS["block_token_forwards"] += tokens_used * num_layers
     # Keep only best
     best_ids = np.argsort(fitnesses)[:num_survive]
     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
@@ -267,6 +309,16 @@ def parse_args():
     parser.add_argument("--save_dir", type=str, help="Where to save sparse model.")
     parser.add_argument("--drop_config_dir", type=str, help="Where to save layer drop config.")
     parser.add_argument(
+        "--prefix_cache",
+        action="store_true",
+        help="FastEvo: exact prefix caching of the parent's block inputs during selection.",
+    )
+    parser.add_argument(
+        "--fast_eval",
+        action="store_true",
+        help="FastEvo: pinned target logits and no CPU-side copy when moving them to GPU (exact).",
+    )
+    parser.add_argument(
         "--log_jsonl",
         type=str,
         default=None,
@@ -373,11 +425,27 @@ def main():
         args.legal_to_drop_path, total_blocks
     )  # mask of blocks that can be dropped (all blocks by default)
 
+    if args.fast_eval:
+        FAST_TRANSFER["enabled"] = True
+        target_logits = [t.pin_memory() for t in target_logits]
+
     torch.cuda.synchronize()
-    setup_time = time.perf_counter() - t_setup  # one-time cost: target logits
+    setup_time = time.perf_counter() - t_setup  # one-time cost: target logits (+ pinning)
     write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
 
+    prefix_cache = PrefixCache(model) if args.prefix_cache else None
+
+    def memory_stats():
+        stats = {"peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9}
+        if prefix_cache is not None:
+            stats["peak_cache_gb"] = prefix_cache.peak_cache_bytes / 1e9
+        return stats
+
     # search_time excludes periodic test-set evaluation (eval_time is tracked separately)
+    stage_times = []  # one entry per selection stage run (used to name stages)
+    STAGE_STATS = {}  # per-stage cumulative time / skipped blocks / block-token forwards
+
+    torch.cuda.reset_peak_memory_stats()
     t_search_start = time.perf_counter()
     eval_time = 0.0
 
@@ -454,6 +522,8 @@ def main():
                 "search_time_s": search_time,
                 "eval_time_s": eval_time,
                 **SEARCH_STATS,
+                **STAGE_STATS,
+                **memory_stats(),
                 **log_dict,
                 "parent": get_layer_drop_config(population[0]),
             }
@@ -502,6 +572,7 @@ def main():
             offspring_list.append(offspring)
 
         # Selection in multiple steps
+        reference = population[0]  # current parent: the configuration whose block inputs get cached
         for num_survive, num_tokens in zip(args.survivors_per_selection, args.tokens_per_selection):
             if num_survive == args.survivors_per_selection[-1]:
                 for i in range(
@@ -510,6 +581,9 @@ def main():
                     if population[i] not in offspring_list:
                         offspring_list.append(population[i])
 
+            stage = f"stage{len(stage_times) % len(args.survivors_per_selection) + 1}"
+            skipped_before, block_tok_before = SEARCH_STATS["blocks_skipped"], SEARCH_STATS["block_token_forwards"]
+            t_stage = time.perf_counter()
             offspring_list, train_fitnesses = selection(
                 model=model,
                 layers=layers,
@@ -521,6 +595,18 @@ def main():
                 num_tokens=num_tokens,
                 fitness_fn=args.fitness_fn,
                 target_logits=target_logits,
+                prefix_cache=prefix_cache,
+                reference=reference,
+            )
+            stage_times.append(stage)
+            STAGE_STATS[f"{stage}_time_s"] = STAGE_STATS.get(f"{stage}_time_s", 0.0) + time.perf_counter() - t_stage
+            STAGE_STATS[f"{stage}_blocks_skipped"] = (
+                STAGE_STATS.get(f"{stage}_blocks_skipped", 0) + SEARCH_STATS["blocks_skipped"] - skipped_before
+            )
+            STAGE_STATS[f"{stage}_block_token_forwards"] = (
+                STAGE_STATS.get(f"{stage}_block_token_forwards", 0)
+                + SEARCH_STATS["block_token_forwards"]
+                - block_tok_before
             )
 
         population = offspring_list
@@ -564,6 +650,7 @@ def main():
             "gen": args.generations,
             "search_time_s": final_search_time,
             **SEARCH_STATS,
+            **memory_stats(),
             **log_dict,
             "parent": layer_drop_config,
         }

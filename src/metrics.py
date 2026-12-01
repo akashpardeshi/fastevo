@@ -38,52 +38,67 @@ def compute_perplexity(model, data, batch_size: int = 1):
 
 
 
+# FastEvo --fast_eval: move target logits to GPU without the CPU-side torch.cat copy, from pinned memory.
+# Values are identical; only the transfer changes. Shared by compute_kl_div and the prefix cache.
+FAST_TRANSFER = {"enabled": False}
+
+
+def targets_to_device(target_logits, i, j, device):
+    if FAST_TRANSFER["enabled"] and j - i == 1:
+        return target_logits[i].to(device, non_blocking=True)
+    return torch.cat(target_logits[i:j]).to(device)
+
+
+def kl_accumulate(lm_logits, targets, state):
+    """Fold one sequence's logits into the running KL estimate.
+    state = (kl_div_running, tokens_processed). Shared by compute_kl_div and the prefix cache so both
+    paths execute identical ops (bitwise-equal fitness)."""
+    kl_div_running, tokens_processed = state
+    # Don't predict last token (not required, can be removed)
+    shift_logits = lm_logits[:, :-1, :].contiguous()
+    shift_targets = targets[:, :-1, :]
+
+    #Squeeze on GPU
+    torch.cuda.empty_cache()
+    for i in range(0, shift_logits.shape[1], 1024):
+        j = min(i + 1024, shift_logits.shape[1])
+        shift_logits_batch = shift_logits[:, i:j, :]
+        shift_targets_batch = shift_targets[:, i:j, :]
+        loss_batch = F.kl_div(
+            shift_logits_batch.reshape(-1, shift_logits_batch.size(-1)).log_softmax(dim=-1),
+            shift_targets_batch.reshape(-1, shift_targets_batch.size(-1)).log_softmax(dim=-1),
+            log_target=True,
+            reduction="batchmean",
+        )
+        # Calculate negative log likelihood
+        a = shift_targets_batch.numel() / (tokens_processed + shift_targets_batch.numel())
+        b = tokens_processed / (tokens_processed + shift_targets_batch.numel())
+        kl_div_running = a * loss_batch + b * kl_div_running
+        # Update number of processed tokens
+        tokens_processed += shift_targets_batch.numel()
+        del shift_logits_batch, shift_targets_batch, loss_batch
+        torch.cuda.empty_cache()
+    return kl_div_running, tokens_processed
+
+
 @torch.no_grad()
 def compute_kl_div(model, data, target_logits, batch_size: int = 1):
     num_samples = len(data)
     device = next(model.parameters()).device
-    # Running estimate of negative log-likelihood
-    kl_div_running = 0
-    # Number of tokens processed to far
-    tokens_processed = 0
+    # (running KL estimate, number of tokens processed so far)
+    state = (0, 0)
     # Loop through each batch
     for i in trange(0, num_samples, batch_size, desc="Computing KL Divergence", leave=False):
         torch.cuda.empty_cache()
         j = min(i + batch_size, num_samples)
-       
+
         inputs = torch.cat(data[i:j]).to(device)
-        targets = torch.cat(target_logits[i:j]).to(device)
+        targets = targets_to_device(target_logits, i, j, device)
         # Forward pass through the model
         lm_logits = model(inputs).logits
+        state = kl_accumulate(lm_logits, targets, state)
 
-        # Don't predict last token (not required, can be removed)
-        shift_logits = lm_logits[:, :-1, :].contiguous()
-        shift_targets = targets[:, :-1, :]
-        
-      
-        #Squeeze on GPU 
-        torch.cuda.empty_cache()
-        for i in range(0, shift_logits.shape[1], 1024):
-            j = min(i + 1024, shift_logits.shape[1])
-            shift_logits_batch = shift_logits[:, i:j, :]
-            shift_targets_batch = shift_targets[:, i:j, :]
-            loss_batch = F.kl_div(
-                shift_logits_batch.reshape(-1, shift_logits_batch.size(-1)).log_softmax(dim=-1),
-                shift_targets_batch.reshape(-1, shift_targets_batch.size(-1)).log_softmax(dim=-1),
-                log_target=True,
-                reduction="batchmean",
-            )
-            # Calculate negative log likelihood
-            a = shift_targets_batch.numel() / (tokens_processed + shift_targets_batch.numel())
-            b = tokens_processed / (tokens_processed + shift_targets_batch.numel())
-            kl_div_running = a * loss_batch + b * kl_div_running
-            # Update number of processed tokens
-            tokens_processed += shift_targets_batch.numel()
-            del shift_logits_batch, shift_targets_batch, loss_batch
-            torch.cuda.empty_cache()      
-        
- 
-    return kl_div_running.item()
+    return state[0].item()
 
 
 @torch.no_grad()
