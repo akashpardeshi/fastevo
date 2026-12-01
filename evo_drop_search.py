@@ -49,6 +49,10 @@ SEARCH_STATS = {
     "race_early_stops": 0,
     "race_docs_seen": 0,
     "race_docs_total": 0,
+    # refresh period (--refresh_every): minibatch resamples, parent cache rebuilds / reuses
+    "refresh_resamples": 0,
+    "refresh_ref_rebuilds": 0,
+    "refresh_ref_reuses": 0,
 }
 
 
@@ -172,22 +176,8 @@ def race_selection(
     return fitnesses
 
 
-def selection(
-    model,
-    layers,
-    candidates,
-    num_survive: int,
-    calibration_data,
-    num_tokens: int,
-    drop_two_consecutive: bool,
-    invert_fitness: bool,
-    fitness_fn: str = "ppl",
-    target_logits: Optional[List[torch.Tensor]] = None,
-    prefix_cache: Optional[PrefixCache] = None,
-    reference=None,
-    detail_log=None,
-    race=None,
-):
+def sample_minibatch(calibration_data, target_logits, num_tokens: int, fitness_fn: str):
+    """Random selection minibatch with exactly num_tokens tokens (upstream sampling, unchanged)."""
     calibration_minibatch = []
     minibatch_ids = []
     target_logits_minibatch = []
@@ -210,6 +200,122 @@ def selection(
 
     if len(target_logits_minibatch) == 0:
         target_logits_minibatch = None
+    return calibration_minibatch, target_logits_minibatch, tokens_used
+
+
+class StageCache:
+    """Refresh-period state of one selection stage (--refresh_every K > 1).
+
+    Holds the stage's fixed minibatch (resampled every K generations) and a persistent prefix cache of
+    the reference (parent) on it, with the reference's per-document KL. While both the minibatch and the
+    parent are unchanged, the parent is never re-run: its fitness is looked up and offspring start from
+    the cached block inputs.
+    """
+
+    def __init__(self, model):
+        self.cache = PrefixCache(model)
+        self.minibatch = None
+        self.targets = None
+        self.tokens = None
+        self.ref = None  # configuration the cache was built for
+        self.ref_doc_kl = None
+
+    def refresh(self, calibration_data, target_logits, num_tokens, fitness_fn):
+        self.minibatch, self.targets, _ = sample_minibatch(calibration_data, target_logits, num_tokens, fitness_fn)
+        self.tokens = [x.shape[1] for x in self.minibatch]
+        self.invalidate()
+
+    def invalidate(self):
+        self.ref = None
+        self.ref_doc_kl = None
+        self.cache.clear()
+
+
+def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race):
+    """Selection on a stage's fixed minibatch, reusing the parent's cache and per-document KL.
+    Fitness = token-weighted mean of per-document KL. With race=(z, min_docs) and the parent among the
+    candidates, offspring are raced against the stored parent KL document by document."""
+    sc = stage_cache
+    num_layers = len(layers)
+    tokens = sc.tokens
+    num_tok = sum(tokens)
+    ref_idx = next((i for i, c in enumerate(candidates) if c == reference), None)
+
+    if sc.ref != reference or sc.ref_doc_kl is None:
+        load_states(model, layers, reference, drop_two_consecutive)
+        sc.cache.begin()
+        sc.ref_doc_kl = [sc.cache.build_one(x, sc.targets, d) for d, x in enumerate(sc.minibatch)]
+        sc.ref = copy.deepcopy(reference)
+        SEARCH_STATS["tokens_forwarded"] += num_tok
+        SEARCH_STATS["block_token_forwards"] += num_tok * num_layers
+        SEARCH_STATS["refresh_ref_rebuilds"] += 1
+    else:
+        SEARCH_STATS["refresh_ref_reuses"] += 1
+
+    fitnesses = [math.inf] * len(candidates)
+    if ref_idx is not None:
+        fitnesses[ref_idx] = weighted_kl(sc.ref_doc_kl, tokens)
+        SEARCH_STATS["candidate_evals"] += 1
+    offspring = [i for i in range(len(candidates)) if i != ref_idx]
+    starts = {i: first_changed_block(candidates[i], reference, drop_two_consecutive) for i in offspring}
+    assert all(s is not None for s in starts.values()), "duplicate of reference among candidates"
+    SEARCH_STATS["candidate_evals"] += len(offspring)
+    SEARCH_STATS["blocks_skipped"] += sum(starts.values())
+
+    racing = race is not None and ref_idx is not None
+    doc_kl = {i: [] for i in offspring}
+    active = set(offspring)
+    for d in range(len(sc.minibatch)):
+        if not active:
+            break
+        for i in sorted(active):
+            load_states(model, layers, candidates[i], drop_two_consecutive)
+            doc_kl[i].append(sc.cache.kl_one(starts[i], d, sc.targets))
+            SEARCH_STATS["tokens_forwarded"] += tokens[d]
+            SEARCH_STATS["block_token_forwards"] += tokens[d] * (num_layers - starts[i])
+        if racing:
+            z, min_docs = race
+            for i in list(active):
+                if clearly_worse(doc_kl[i], sc.ref_doc_kl[: d + 1], tokens[: d + 1], z, min_docs):
+                    active.discard(i)
+                    SEARCH_STATS["race_dropped"] += 1
+    if racing:
+        seen = max((len(v) for v in doc_kl.values()), default=0)
+        SEARCH_STATS["race_docs_seen"] += seen
+        SEARCH_STATS["race_docs_total"] += len(sc.minibatch)
+        if not active and seen < len(sc.minibatch):
+            SEARCH_STATS["race_early_stops"] += 1
+    for i in active:  # survivors of the race (or all offspring) have scored every document
+        fitnesses[i] = weighted_kl(doc_kl[i], tokens)
+    best_ids = np.argsort(fitnesses)[:num_survive]
+    return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
+
+
+def selection(
+    model,
+    layers,
+    candidates,
+    num_survive: int,
+    calibration_data,
+    num_tokens: int,
+    drop_two_consecutive: bool,
+    invert_fitness: bool,
+    fitness_fn: str = "ppl",
+    target_logits: Optional[List[torch.Tensor]] = None,
+    prefix_cache: Optional[PrefixCache] = None,
+    reference=None,
+    detail_log=None,
+    race=None,
+    stage_cache: Optional[StageCache] = None,
+):
+    if stage_cache is not None and reference is not None:
+        assert fitness_fn == "kl" and not invert_fitness, "refresh period: KL fitness, minimization"
+        return fixed_token_selection(
+            model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race
+        )
+    calibration_minibatch, target_logits_minibatch, tokens_used = sample_minibatch(
+        calibration_data, target_logits, num_tokens, fitness_fn
+    )
     num_layers = len(layers)
     if race is not None and prefix_cache is not None and reference is not None and reference in candidates:
         assert fitness_fn == "kl" and not invert_fitness and num_survive == 1, "racing: KL, minimization, 1 survivor"
@@ -400,6 +506,13 @@ def parse_args():
         help="FastEvo racing (inexact): in the final selection stage, drop an offspring once its paired KL gap "
         "to the parent exceeds race_z standard errors. Requires --prefix_cache.",
     )
+    parser.add_argument(
+        "--refresh_every",
+        type=int,
+        default=1,
+        help="FastEvo refresh period K (inexact if > 1): each selection stage keeps its minibatch for K generations "
+        "and reuses the parent's cached activations and fitness while the parent is unchanged. 1 = upstream.",
+    )
     parser.add_argument("--race_min_docs", type=int, default=4, help="Documents scored before racing may drop.")
     parser.add_argument(
         "--log_selection_details",
@@ -523,6 +636,11 @@ def main():
     write_record({"event": "setup", "target_logits_time_s": setup_time, "args": vars(args)})
 
     prefix_cache = PrefixCache(model) if args.prefix_cache else None
+    stage_caches = None
+    if args.refresh_every > 1:
+        assert args.prefix_cache, "--refresh_every requires --prefix_cache"
+        assert not args.log_selection_details, "--log_selection_details is for exact runs"
+        stage_caches = [StageCache(model) for _ in args.survivors_per_selection]
     race = None
     if args.race_z is not None:
         assert args.prefix_cache, "--race_z requires --prefix_cache"
@@ -537,6 +655,8 @@ def main():
         stats = {"peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9}
         if prefix_cache is not None:
             stats["peak_cache_gb"] = prefix_cache.peak_cache_bytes / 1e9
+        if stage_caches is not None:  # persistent per-stage caches coexist, so their peaks add up
+            stats["peak_cache_gb"] = sum(sc.cache.peak_cache_bytes for sc in stage_caches) / 1e9
         return stats
 
     # search_time excludes periodic test-set evaluation (eval_time is tracked separately)
@@ -679,9 +799,16 @@ def main():
                     if population[i] not in offspring_list:
                         offspring_list.append(population[i])
 
-            stage = f"stage{len(stage_times) % len(args.survivors_per_selection) + 1}"
+            stage_idx = len(stage_times) % len(args.survivors_per_selection)
+            stage = f"stage{stage_idx + 1}"
             skipped_before, block_tok_before = SEARCH_STATS["blocks_skipped"], SEARCH_STATS["block_token_forwards"]
             t_stage = time.perf_counter()
+            stage_cache = None
+            if stage_caches is not None:
+                stage_cache = stage_caches[stage_idx]
+                if gen_id % args.refresh_every == 0:  # resample this stage's fixed minibatch
+                    stage_cache.refresh(calibration_data, target_logits, num_tokens, args.fitness_fn)
+                    SEARCH_STATS["refresh_resamples"] += 1
             offspring_list, train_fitnesses = selection(
                 model=model,
                 layers=layers,
@@ -696,6 +823,7 @@ def main():
                 prefix_cache=prefix_cache,
                 reference=reference,
                 race=race,
+                stage_cache=stage_cache,
                 detail_log=(
                     (lambda rec, g=gen_id, st=stage: detail_file.write(json.dumps({"gen": g, "stage": st, **rec}) + "\n"))
                     if detail_file is not None
