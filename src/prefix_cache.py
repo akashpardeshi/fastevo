@@ -139,7 +139,8 @@ class PrefixCache:
         assert len(self.entries) == i
         self.entries.append((store, layer_kwargs))
         self._track_peak()
-        return kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0].item()
+        # float(): a 1-token document has nothing to predict and kl_accumulate leaves the int 0 untouched
+        return float(kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0])
 
     @torch.no_grad()
     def kl_one(self, start: int, i: int, target_logits: List[torch.Tensor]) -> float:
@@ -147,7 +148,8 @@ class PrefixCache:
         torch.cuda.empty_cache()
         store, layer_kwargs = self.entries[i]
         lm_logits = self._run(store[start], layer_kwargs, start)
-        return kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0].item()
+        # float(): a 1-token document has nothing to predict and kl_accumulate leaves the int 0 untouched
+        return float(kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0])
 
     def release(self, i: int):
         """Free document i's cached activations once every candidate is done with it."""

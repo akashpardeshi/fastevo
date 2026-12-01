@@ -19,8 +19,10 @@ import numpy as np
 def weighted_mean_se(diffs: Sequence[float], weights: Sequence[float]):
     w = np.asarray(weights, float)
     x = np.asarray(diffs, float)
+    if np.sum(w) == 0:
+        return 0.0, math.inf
     m = float(np.sum(w * x) / np.sum(w))
-    if len(x) < 2:
+    if np.count_nonzero(w) < 2:
         return m, math.inf
     var = np.sum(w * (x - m) ** 2) / np.sum(w)
     n_eff = np.sum(w) ** 2 / np.sum(w**2)

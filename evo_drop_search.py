@@ -148,7 +148,7 @@ def race_selection(
         if not active:
             break
         tok = input_ids.shape[1]
-        tokens.append(tok)
+        tokens.append(tok - 1)  # predicted tokens: matches compute_kl_div's token weighting
         load_states(model, layers, reference, drop_two_consecutive)
         doc_kl[ref_idx].append(prefix_cache.build_one(input_ids, targets, d))
         SEARCH_STATS["tokens_forwarded"] += tok
@@ -222,7 +222,7 @@ class StageCache:
 
     def refresh(self, calibration_data, target_logits, num_tokens, fitness_fn):
         self.minibatch, self.targets, _ = sample_minibatch(calibration_data, target_logits, num_tokens, fitness_fn)
-        self.tokens = [x.shape[1] for x in self.minibatch]
+        self.tokens = [x.shape[1] - 1 for x in self.minibatch]  # predicted tokens, as in compute_kl_div
         self.invalidate()
 
     def invalidate(self):
@@ -238,7 +238,7 @@ def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, r
     sc = stage_cache
     num_layers = len(layers)
     tokens = sc.tokens
-    num_tok = sum(tokens)
+    num_tok = sum(t + 1 for t in tokens)  # forwarded tokens (weights are predicted tokens)
     ref_idx = next((i for i, c in enumerate(candidates) if c == reference), None)
 
     if sc.ref != reference or sc.ref_doc_kl is None:
@@ -271,8 +271,8 @@ def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, r
         for i in sorted(active):
             load_states(model, layers, candidates[i], drop_two_consecutive)
             doc_kl[i].append(sc.cache.kl_one(starts[i], d, sc.targets))
-            SEARCH_STATS["tokens_forwarded"] += tokens[d]
-            SEARCH_STATS["block_token_forwards"] += tokens[d] * (num_layers - starts[i])
+            SEARCH_STATS["tokens_forwarded"] += tokens[d] + 1
+            SEARCH_STATS["block_token_forwards"] += (tokens[d] + 1) * (num_layers - starts[i])
         if racing:
             z, min_docs = race
             for i in list(active):
