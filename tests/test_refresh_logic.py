@@ -7,6 +7,9 @@ correct fitness of every candidate is known in closed form. Checks:
   1. without racing, fitnesses equal the token-weighted closed form and the best candidate wins
   2. the parent's cache is reused while it is unchanged and rebuilt when it changes
   3. racing keeps the correct winner when gaps are large, and stops early when the parent dominates
+  4. stage-1 halving (parent not a candidate), on the refresh path and the plain prefix-cache path:
+     with keep >= #offspring it changes nothing; with keep < #offspring it cuts after min_tokens and
+     still returns the correct best 2
 """
 
 import copy
@@ -49,6 +52,9 @@ class FakeCache:
 
     def clear(self):
         self.entries = None
+
+    def release(self, d):
+        pass
 
 
 def fake_load_states(model, layers, state, two):
@@ -129,6 +135,31 @@ def main():
         early += eds.SEARCH_STATS["race_early_stops"] > stops_before
     ok &= wrong == 0 and early > 0
     print(f"[3] racing: wrong winners {wrong}/200 (gaps >> noise here), early stops {early}/200")
+
+    # 4. halving on stage 1 (parent not among candidates)
+    wrong_r = wrong_p = 0
+    for t in range(100):
+        sc = make_stage(6)
+        parent = rand_state()
+        cands = unique_children(parent, 32)
+        surv_full, fit_full = eds.fixed_token_selection(None, layers, cands, 2, sc, parent, False, None)
+        surv_same, fit_same = eds.fixed_token_selection(None, layers, cands, 2, sc, parent, False, None, (32, 256))
+        if t == 0:
+            ok &= surv_same == surv_full and fit_same == fit_full
+            print(f"[4a] keep=32 identical to no halving: {surv_same == surv_full and fit_same == fit_full}")
+        cuts = eds.SEARCH_STATS["halving_cuts"]
+        surv_h, fit_h = eds.fixed_token_selection(None, layers, cands, 2, sc, parent, False, None, (8, 256))
+        ok &= eds.SEARCH_STATS["halving_cuts"] == cuts + 1
+        wrong_r += surv_h != surv_full or any(abs(a - b) > 1e-12 for a, b in zip(fit_h, fit_full))
+        # plain prefix-cache path: same minibatch, fresh fake cache
+        pc = FakeCache()
+        fits = eds.halving_selection(None, layers, cands, sc.minibatch, sc.targets, pc, parent, False, (8, 256))
+        best2 = sorted(range(len(cands)), key=lambda i: fits[i])[:2]
+        wrong_p += [cands[i] for i in best2] != surv_full
+        ok &= sum(f != math.inf for f in fits) == 8
+    ok &= wrong_r == 0 and wrong_p == 0
+    print(f"[4b] halving keep=8: wrong survivors refresh path {wrong_r}/100, plain path {wrong_p}/100; "
+          f"dropped {eds.SEARCH_STATS['halving_dropped']} offspring")
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

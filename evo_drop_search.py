@@ -53,6 +53,9 @@ SEARCH_STATS = {
     "refresh_resamples": 0,
     "refresh_ref_rebuilds": 0,
     "refresh_ref_reuses": 0,
+    # stage-1 halving (--halve_keep): offspring cut after the first scored tokens, cuts made
+    "halving_dropped": 0,
+    "halving_cuts": 0,
 }
 
 
@@ -176,6 +179,55 @@ def race_selection(
     return fitnesses
 
 
+def halve(active, doc_kl, tokens, halving, halved):
+    """Stage-1 successive halving: once >= min_tokens predicted tokens are scored, keep the `keep`
+    offspring with the lowest running KL. Returns (active, halved)."""
+    if halving is None or halved:
+        return active, halved
+    keep, min_tokens = halving
+    if sum(tokens) < max(min_tokens, 1):
+        return active, False
+    if len(active) > keep:
+        ranked = sorted(active, key=lambda i: weighted_kl(doc_kl[i], tokens))
+        SEARCH_STATS["halving_dropped"] += len(active) - keep
+        active = set(ranked[:keep])
+    SEARCH_STATS["halving_cuts"] += 1
+    return active, True
+
+
+def halving_selection(model, layers, candidates, minibatch, targets, prefix_cache, reference, drop_two_consecutive, halving):
+    """Stage 1 (parent not a candidate) with successive halving, document by document.
+    Returns fitnesses; offspring cut by halving get +inf."""
+    num_layers = len(layers)
+    starts = [first_changed_block(c, reference, drop_two_consecutive) for c in candidates]
+    assert all(s is not None for s in starts), "duplicate of reference among candidates"
+    doc_kl = {i: [] for i in range(len(candidates))}
+    tokens = []
+    active, halved = set(range(len(candidates))), False
+    prefix_cache.begin()
+    for d, input_ids in enumerate(minibatch):
+        tok = input_ids.shape[1]
+        tokens.append(tok - 1)  # predicted tokens: matches compute_kl_div's token weighting
+        load_states(model, layers, reference, drop_two_consecutive)
+        prefix_cache.build_one(input_ids, targets, d)  # cache only; the parent is not a candidate here
+        SEARCH_STATS["block_token_forwards"] += tok * num_layers
+        for i in sorted(active):
+            load_states(model, layers, candidates[i], drop_two_consecutive)
+            doc_kl[i].append(prefix_cache.kl_one(starts[i], d, targets))
+            SEARCH_STATS["tokens_forwarded"] += tok
+            SEARCH_STATS["block_token_forwards"] += tok * (num_layers - starts[i])
+        prefix_cache.release(d)
+        active, halved = halve(active, doc_kl, tokens, halving, halved)
+    prefix_cache.clear()
+    SEARCH_STATS["cache_build_passes"] += 1
+    SEARCH_STATS["candidate_evals"] += len(candidates)
+    SEARCH_STATS["blocks_skipped"] += sum(starts)
+    fitnesses = [math.inf] * len(candidates)
+    for i in active:
+        fitnesses[i] = weighted_kl(doc_kl[i], tokens)
+    return fitnesses
+
+
 def sample_minibatch(calibration_data, target_logits, num_tokens: int, fitness_fn: str):
     """Random selection minibatch with exactly num_tokens tokens (upstream sampling, unchanged)."""
     calibration_minibatch = []
@@ -231,7 +283,9 @@ class StageCache:
         self.cache.clear()
 
 
-def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race):
+def fixed_token_selection(
+    model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race, halving=None
+):
     """Selection on a stage's fixed minibatch, reusing the parent's cache and per-document KL.
     Fitness = token-weighted mean of per-document KL. With race=(z, min_docs) and the parent among the
     candidates, offspring are raced against the stored parent KL document by document."""
@@ -263,8 +317,9 @@ def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, r
     SEARCH_STATS["blocks_skipped"] += sum(starts.values())
 
     racing = race is not None and ref_idx is not None
+    halving = halving if ref_idx is None else None  # halving is for stage 1 (parent not a candidate)
     doc_kl = {i: [] for i in offspring}
-    active = set(offspring)
+    active, halved = set(offspring), False
     for d in range(len(sc.minibatch)):
         if not active:
             break
@@ -279,13 +334,14 @@ def fixed_token_selection(model, layers, candidates, num_survive, stage_cache, r
                 if clearly_worse(doc_kl[i], sc.ref_doc_kl[: d + 1], tokens[: d + 1], z, min_docs):
                     active.discard(i)
                     SEARCH_STATS["race_dropped"] += 1
+        active, halved = halve(active, doc_kl, tokens[: d + 1], halving, halved)
     if racing:
         seen = max((len(v) for v in doc_kl.values()), default=0)
         SEARCH_STATS["race_docs_seen"] += seen
         SEARCH_STATS["race_docs_total"] += len(sc.minibatch)
         if not active and seen < len(sc.minibatch):
             SEARCH_STATS["race_early_stops"] += 1
-    for i in active:  # survivors of the race (or all offspring) have scored every document
+    for i in active:  # survivors of the race / halving (or all offspring) have scored every document
         fitnesses[i] = weighted_kl(doc_kl[i], tokens)
     best_ids = np.argsort(fitnesses)[:num_survive]
     return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
@@ -307,11 +363,12 @@ def selection(
     detail_log=None,
     race=None,
     stage_cache: Optional[StageCache] = None,
+    halving=None,
 ):
     if stage_cache is not None and reference is not None:
         assert fitness_fn == "kl" and not invert_fitness, "refresh period: KL fitness, minimization"
         return fixed_token_selection(
-            model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race
+            model, layers, candidates, num_survive, stage_cache, reference, drop_two_consecutive, race, halving
         )
     calibration_minibatch, target_logits_minibatch, tokens_used = sample_minibatch(
         calibration_data, target_logits, num_tokens, fitness_fn
@@ -322,6 +379,15 @@ def selection(
         fitnesses = race_selection(
             model, layers, candidates, candidates.index(reference), calibration_minibatch,
             target_logits_minibatch, prefix_cache, drop_two_consecutive, *race,
+        )
+        best_ids = np.argsort(fitnesses)[:num_survive]
+        return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
+    if halving is not None and prefix_cache is not None and reference is not None and reference not in candidates:
+        assert fitness_fn == "kl" and not invert_fitness, "halving: KL, minimization"
+        assert halving[0] >= num_survive, "--halve_keep must be >= the stage's survivors"
+        fitnesses = halving_selection(
+            model, layers, candidates, calibration_minibatch, target_logits_minibatch, prefix_cache, reference,
+            drop_two_consecutive, halving,
         )
         best_ids = np.argsort(fitnesses)[:num_survive]
         return [candidates[i] for i in best_ids], [fitnesses[i] for i in best_ids]
@@ -520,6 +586,15 @@ def parse_args():
     )
     parser.add_argument("--race_min_docs", type=int, default=4, help="Documents scored before racing may drop.")
     parser.add_argument(
+        "--halve_keep",
+        type=int,
+        default=None,
+        help="FastEvo stage-1 halving (inexact): in stages without the parent, score every offspring on the first "
+        "documents (>= --halve_min_tokens predicted tokens), then only the halve_keep best on the rest. "
+        "Requires --prefix_cache.",
+    )
+    parser.add_argument("--halve_min_tokens", type=int, default=256, help="Predicted tokens scored before halving.")
+    parser.add_argument(
         "--log_selection_details",
         type=str,
         default=None,
@@ -651,6 +726,11 @@ def main():
         assert args.prefix_cache, "--race_z requires --prefix_cache"
         assert not args.log_selection_details, "--log_selection_details is for exact runs"
         race = (args.race_z, args.race_min_docs)
+    halving = None
+    if args.halve_keep is not None:
+        assert args.prefix_cache, "--halve_keep requires --prefix_cache"
+        assert not args.log_selection_details, "--log_selection_details is for exact runs"
+        halving = (args.halve_keep, args.halve_min_tokens)
     detail_file = None
     if args.log_selection_details:
         assert args.prefix_cache, "--log_selection_details requires --prefix_cache"
@@ -829,6 +909,7 @@ def main():
                 reference=reference,
                 race=race,
                 stage_cache=stage_cache,
+                halving=halving,
                 detail_log=(
                     (lambda rec, g=gen_id, st=stage: detail_file.write(json.dumps({"gen": g, "stage": st, **rec}) + "\n"))
                     if detail_file is not None
