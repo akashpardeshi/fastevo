@@ -247,8 +247,73 @@ def fig_ablation():
     save(fig, "fig4_ablation_50")
 
 
+# ---------------------------------------------------------------- figure 5: equal compute vs. EvoPress
+def record(group, sp, seed):
+    p = os.path.join(ROOT, "runs", group, "Mistral-7B-v0.3", f"sparsity_{sp}", f"seed_{seed}", "log.jsonl")
+    if not os.path.exists(p):
+        return None
+    r = json.loads(open(p).read().strip().splitlines()[-1])
+    return r if r.get("event") == "final" and "full_train_ppl" in r else None
+
+
+def equal_time_groups(sp, metric):
+    """{label: (list of metric values, mean minutes)}. Best-of-3 picks the lowest calibration ppl among
+    seeds {0,1,2}, {3,4,5}, {6,7,8} and reports that run's metric (selection never sees test data)."""
+    def collect(group, seeds):
+        rs = [r for r in (record(group, sp, s) for s in seeds) if r]
+        return [r[metric] for r in rs], [r["search_time_s"] / 60 for r in rs]
+
+    out = {}
+    v, t = collect("exact_fast", (0, 1, 2))  # same models as original EvoPress; time from the original code
+    orig_t = [x / 60 for x in [record("baseline", sp, 0)["search_time_s"]]] if record("baseline", sp, 0) else t
+    out["EvoPress\n(1 run)"] = (v, mean(orig_t))
+    v, t = collect("refresh8_race_halve12_min1024", (0, 1, 2))
+    out["FastEvo\n(1 run)"] = (v, mean(t))
+    best, bt = [], []
+    for trio in ((0, 1, 2), (3, 4, 5), (6, 7, 8)):
+        rs = [r for r in (record("refresh8_race_halve12_min1024", sp, s) for s in trio) if r]
+        if len(rs) == 3:
+            b = min(rs, key=lambda r: r["full_train_ppl"])
+            best.append(b[metric])
+            bt.append(sum(r["search_time_s"] for r in rs) / 60)
+    if best:
+        out["FastEvo\nbest of 3"] = (best, mean(bt))
+    v, t = collect("fast_equal_time", (0, 1, 2))
+    if v:
+        out["FastEvo\n3× gens"] = (v, mean(t))
+    return out
+
+
+def fig_equal_time(metric="ppl_eval/fineweb_edu", metric_label="FineWeb-Edu test perplexity"):
+    sps = ["0.375", "0.5"]
+    colors = [C_ORIG, C_SAFE, C_SAFE, C_SAFE]
+    fig, axes = plt.subplots(1, 2, figsize=(COL_CM * CM, 10 * CM))
+    for ax, sp in zip(axes, sps):
+        groups = equal_time_groups(sp, metric)
+        for i, ((label, (vals, mins)), c) in enumerate(zip(groups.items(), colors)):
+            ax.scatter([i] * len(vals), vals, s=90, color=c, edgecolors="white", linewidths=1.5, zorder=3,
+                       marker="o" if i == 0 else "D")
+            if vals:
+                m = mean(vals)
+                ax.plot([i - 0.28, i + 0.28], [m, m], color=INK, lw=2, zorder=4, solid_capstyle="butt")
+            ax.text(i, -0.2, f"{mins:.0f} min", transform=ax.get_xaxis_transform(), ha="center", va="top",
+                    fontsize=11.5, color=INK2)
+        ax.set_xticks(range(len(groups)))
+        ax.set_xticklabels(list(groups), fontsize=11.5)
+        ax.set_xlim(-0.6, len(groups) - 0.4)
+        ax.margins(y=0.2)
+        ax.grid(axis="x", visible=False)
+        ax.set_title(f"{float(sp) * 100:g}% depth sparsity", loc="left", fontsize=15)
+    axes[0].set_ylabel(metric_label)
+    fig.text(0.5, -0.06, "Dots: independent runs; bar: mean. Best-of-3 picks by calibration perplexity, "
+             "never by test data.", ha="center", fontsize=11, color=INK2)
+    fig.tight_layout(w_pad=2.0)
+    save(fig, "fig5_equal_time")
+
+
 if __name__ == "__main__":
     fig_method()
     print(fig_waterfall())
     fig_sparsity()
     fig_ablation()
+    fig_equal_time()
