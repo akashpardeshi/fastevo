@@ -32,6 +32,7 @@ from src.model_utils import (
 from src.metrics import compute_perplexity, compute_kl_div, FAST_TRANSFER
 from src.prefix_cache import PrefixCache, first_changed_block
 from src.racing import clearly_worse, weighted_kl
+from src.route2 import CEMMutation, SimulatedAnnealing
 
 # Search cost counters (FastEvo instrumentation). Only fitness evaluations made by
 # the search itself are counted; periodic test-set evaluation is excluded.
@@ -56,6 +57,10 @@ SEARCH_STATS = {
     # stage-1 halving (--halve_keep): offspring cut after the first scored tokens, cuts made
     "halving_dropped": 0,
     "halving_cuts": 0,
+    # Route 2 simulated annealing (--sa_t0): final-stage outcomes
+    "sa_better": 0,
+    "sa_worse_accepted": 0,
+    "sa_rejected": 0,
 }
 
 
@@ -375,7 +380,8 @@ def selection(
     )
     num_layers = len(layers)
     if race is not None and prefix_cache is not None and reference is not None and reference in candidates:
-        assert fitness_fn == "kl" and not invert_fitness and num_survive == 1, "racing: KL, minimization, 1 survivor"
+        assert fitness_fn == "kl" and not invert_fitness, "racing: KL, minimization"
+        assert num_survive in (1, len(candidates)), "racing: 1 survivor (or all, ranked, for annealing)"
         fitnesses = race_selection(
             model, layers, candidates, candidates.index(reference), calibration_minibatch,
             target_logits_minibatch, prefix_cache, drop_two_consecutive, *race,
@@ -594,6 +600,25 @@ def parse_args():
         "Requires --prefix_cache.",
     )
     parser.add_argument("--halve_min_tokens", type=int, default=256, help="Predicted tokens scored before halving.")
+    # Route 2 (src/route2.py)
+    parser.add_argument(
+        "--sa_t0",
+        type=float,
+        default=None,
+        help="FastEvo Route 2 simulated annealing: initial temperature (KL units). Off if unset.",
+    )
+    parser.add_argument("--sa_t1", type=float, default=2e-4, help="Annealing: final temperature (geometric cooling).")
+    parser.add_argument("--sa_archive", type=int, default=4, help="Annealing: accepted parents re-scored at the end.")
+    parser.add_argument(
+        "--sa_final_tokens", type=int, default=65536, help="Annealing: tokens for the final re-scoring of finalists."
+    )
+    parser.add_argument(
+        "--cem_alpha",
+        type=float,
+        default=None,
+        help="FastEvo Route 2 CEM mutation: learning rate of the per-unit drop probabilities. Off if unset.",
+    )
+    parser.add_argument("--cem_eps", type=float, default=0.05, help="CEM mutation: weight floor (exploration).")
     parser.add_argument(
         "--log_selection_details",
         type=str,
@@ -726,6 +751,15 @@ def main():
         assert args.prefix_cache, "--race_z requires --prefix_cache"
         assert not args.log_selection_details, "--log_selection_details is for exact runs"
         race = (args.race_z, args.race_min_docs)
+    if args.population_size > 1:
+        assert args.race_z is None, "racing compares offspring to a single parent; use --population_size 1"
+    sa = None
+    if args.sa_t0 is not None:
+        assert args.population_size == 1, "annealing replaces a single parent"
+        sa = SimulatedAnnealing(args.sa_t0, args.sa_t1, args.generations, args.seed, args.sa_archive)
+    cem = None
+    if args.cem_alpha is not None:
+        assert not args.drop_two_consecutive, "CEM mutation: per-block units only"
     halving = None
     if args.halve_keep is not None:
         assert args.prefix_cache, "--halve_keep requires --prefix_cache"
@@ -747,6 +781,9 @@ def main():
     # search_time excludes periodic test-set evaluation (eval_time is tracked separately)
     stage_times = []  # one entry per selection stage run (used to name stages)
     STAGE_STATS = {}  # per-stage cumulative time / skipped blocks / block-token forwards
+
+    if args.cem_alpha is not None:
+        cem = CEMMutation(total_blocks, blocks_to_remove / total_blocks, args.cem_alpha, args.cem_eps, args.seed)
 
     torch.cuda.reset_peak_memory_stats()
     t_search_start = time.perf_counter()
@@ -828,6 +865,8 @@ def main():
                 **STAGE_STATS,
                 **memory_stats(),
                 **log_dict,
+                **({"sa_temperature": sa.temperature(gen_id)} if sa is not None else {}),
+                **({"cem_entropy": cem.entropy()} if cem is not None else {}),
                 "parent": get_layer_drop_config(population[0]),
             }
         )
@@ -852,13 +891,17 @@ def main():
                 else:
                     subblock_type = "mlp"
 
-                remove_ind = random.randint(0, total_blocks - 1)
-                while offspring[subblock_type][remove_ind]:
+                if cem is not None:  # learned (CEM) choice of which units to swap
+                    remove_ind = cem.pick_drop(offspring, subblock_type)
+                    add_ind = cem.pick_restore(offspring, subblock_type)
+                else:
                     remove_ind = random.randint(0, total_blocks - 1)
+                    while offspring[subblock_type][remove_ind]:
+                        remove_ind = random.randint(0, total_blocks - 1)
 
-                add_ind = random.randint(0, total_blocks - 1)
-                while not offspring[subblock_type][add_ind]:
                     add_ind = random.randint(0, total_blocks - 1)
+                    while not offspring[subblock_type][add_ind]:
+                        add_ind = random.randint(0, total_blocks - 1)
 
                 offspring[subblock_type][remove_ind] = True
                 offspring[subblock_type][add_ind] = False
@@ -876,7 +919,9 @@ def main():
 
         # Selection in multiple steps
         reference = population[0]  # current parent: the configuration whose block inputs get cached
-        for num_survive, num_tokens in zip(args.survivors_per_selection, args.tokens_per_selection):
+        num_stages = len(args.survivors_per_selection)
+        for stage_pos, (num_survive, num_tokens) in enumerate(zip(args.survivors_per_selection, args.tokens_per_selection)):
+            is_final = stage_pos == num_stages - 1
             if num_survive == args.survivors_per_selection[-1]:
                 for i in range(
                     len(population)
@@ -898,7 +943,7 @@ def main():
                 model=model,
                 layers=layers,
                 candidates=offspring_list,
-                num_survive=num_survive,
+                num_survive=len(offspring_list) if (sa is not None and is_final) else num_survive,
                 calibration_data=calibration_data,
                 drop_two_consecutive=args.drop_two_consecutive,
                 invert_fitness=args.invert_fitness,
@@ -926,12 +971,47 @@ def main():
                 + SEARCH_STATS["block_token_forwards"]
                 - block_tok_before
             )
+            if cem is not None and stage_pos == 0:
+                cem.update(offspring_list)  # stage-1 survivors are the elites
+
+        if sa is not None:
+            # offspring_list holds every final-stage candidate ranked by fitness; decide parent vs. best offspring
+            parent_pos = next(i for i, c in enumerate(offspring_list) if c == reference)
+            child_pos = next((i for i, c in enumerate(offspring_list) if c != reference), None)
+            parent_fit = train_fitnesses[parent_pos]
+            outcome = "reject" if child_pos is None else sa.accept(parent_fit, train_fitnesses[child_pos], gen_id)
+            SEARCH_STATS[{"better": "sa_better", "worse": "sa_worse_accepted", "reject": "sa_rejected"}[outcome]] += 1
+            keep = parent_pos if outcome == "reject" else child_pos
+            offspring_list, train_fitnesses = [offspring_list[keep]], [train_fitnesses[keep]]
+            sa.remember(offspring_list[0], train_fitnesses[0], gen_id)
 
         population = offspring_list
 
         layer_drop_config = get_layer_drop_config(population[0])
         if args.drop_config_dir:
             os.makedirs(args.drop_config_dir, exist_ok=True)
+            with open(os.path.join(args.drop_config_dir, "layer_drop_config.txt"), "w") as f:
+                for line in layer_drop_config:
+                    f.write(line + "\n")
+
+    if sa is not None:
+        finalists = sa.finalists(population[0])
+        if len(finalists) > 1:
+            population, train_fitnesses = selection(
+                model=model,
+                layers=layers,
+                candidates=finalists,
+                num_survive=1,
+                calibration_data=calibration_data,
+                drop_two_consecutive=args.drop_two_consecutive,
+                invert_fitness=args.invert_fitness,
+                num_tokens=args.sa_final_tokens,
+                fitness_fn=args.fitness_fn,
+                target_logits=target_logits,
+            )
+            SEARCH_STATS["sa_final_from_archive"] = int(population[0] != finalists[0])
+        layer_drop_config = get_layer_drop_config(population[0])
+        if args.drop_config_dir:
             with open(os.path.join(args.drop_config_dir, "layer_drop_config.txt"), "w") as f:
                 for line in layer_drop_config:
                     f.write(line + "\n")
