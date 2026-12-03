@@ -8,6 +8,7 @@ full_train_ppl (perplexity on the full 131K-token calibration set, the quantity 
 """
 
 import json
+import itertools
 import os
 
 import matplotlib
@@ -311,7 +312,71 @@ def fig_equal_time(metric="ppl_eval/fineweb_edu", metric_label="FineWeb-Edu test
     save(fig, "fig5_equal_time")
 
 
+def drop_config(group, sp, seed):
+    """Final config as 64 bits (attn, mlp per block), or None if the run is missing."""
+    p = os.path.join(ROOT, "runs", group, "Mistral-7B-v0.3", f"sparsity_{sp}", f"seed_{seed}",
+                     "layer_drop_config.txt")
+    if not os.path.exists(p):
+        return None
+    bits = []
+    for tok in open(p).read().split():
+        bits += [int("attn" in tok), int("mlp" in tok)]
+    return bits
+
+
+def local_optima_pairs(sp):
+    """Hamming distances between final configs, grouped by how the two runs are related."""
+    def ham(a, b):
+        return sum(x != y for x, y in zip(a, b))
+
+    def seeds(group, rng):
+        return {s: c for s in rng if (c := drop_config(group, sp, s)) is not None}
+
+    exact = seeds("exact_fast", range(3))
+    fast = seeds("refresh8_race_halve12_min1024", range(9))
+    long = seeds("fast_equal_time", range(3))
+    rows = {
+        "EvoPress,\ndifferent seeds": [ham(exact[a], exact[b]) for a, b in itertools.combinations(exact, 2)],
+        "FastEvo,\ndifferent seeds": [ham(fast[a], fast[b]) for a, b in itertools.combinations(fast, 2)],
+        "FastEvo, same run\ncontinued 3× longer": [ham(fast[s], long[s]) for s in long if s in fast],
+    }
+    return rows
+
+
+def fig_local_optima():
+    sps = ["0.375", "0.5"]
+    colors = [C_ORIG, C_SAFE, C_SAFE]
+    markers = ["o", "D", "D"]
+    fig, axes = plt.subplots(1, 2, figsize=(COL_CM * CM, 8.5 * CM), sharey=True)
+    for ax, sp in zip(axes, sps):
+        rows = local_optima_pairs(sp)
+        for r, ((label, ds), c, mk) in enumerate(zip(rows.items(), colors, markers)):
+            y = len(rows) - 1 - r
+            seen = {}
+            for d in sorted(ds):  # stack repeated distances so every pair stays visible
+                k = seen.get(d, 0)
+                seen[d] = k + 1
+                off = (k + 1) // 2 * 0.15 * (1 if k % 2 else -1)
+                ax.scatter(d, y + off, s=48, color=c, marker=mk, edgecolors="white", linewidths=1.2, zorder=3)
+            if ds:
+                med = sorted(ds)[len(ds) // 2]
+                ax.plot([med, med], [y - 0.42, y + 0.42], color=INK, lw=2, zorder=2, solid_capstyle="butt")
+        ax.set_yticks(range(len(rows)))
+        ax.set_yticklabels(list(rows)[::-1], fontsize=11.5)
+        ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.set_xlim(0, 24)
+        ax.grid(axis="y", visible=False)
+        ax.set_xlabel("Blocks that differ (of 64 attn/MLP)")
+        ax.set_title(f"{float(sp) * 100:g}% depth sparsity", loc="left", fontsize=15)
+    fig.text(0.5, -0.05, "Each dot compares the final configurations of two runs; bar: median. "
+             "Searching longer stays put; restarting lands somewhere new.",
+             ha="center", fontsize=11, color=INK2)
+    fig.tight_layout(w_pad=1.5)
+    save(fig, "fig6_local_optima")
+
+
 if __name__ == "__main__":
+    fig_local_optima()
     fig_method()
     print(fig_waterfall())
     fig_sparsity()

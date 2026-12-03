@@ -16,3 +16,8 @@ Suggested captions:
    50%) is fixed by waiting for ≥1024 tokens before the cut.
 4. **fig4_ablation_50**: At 50% sparsity, halving and racing are each harmless on their own; halving fails
    only together with refresh (the same first document decides every cut for 8 generations).
+5. **fig5_equal_time**: Test perplexity when FastEvo gets EvoPress's time budget. Best of 3 restarts
+   (picked on calibration data) beats EvoPress at 37.5%; running 3× longer depends on the seed.
+6. **fig6_local_optima**: How far apart the final configurations of two runs are. Continuing a run 3×
+   longer changes 2–6 of 64 blocks; different seeds end 4–20 apart. Searching longer stays put;
+   restarting lands somewhere new, which motivates Route 2.
