@@ -6,8 +6,9 @@ store the input of every decoder block, and start each offspring's forward pass 
 block. The ops executed are the same as in a full forward, so fitness values are bitwise identical
 and the search follows the same trajectory.
 
-Supports the depth-pruning search (evo_drop_search.py): units are attention / MLP sub-blocks whose
-forward is swapped for a dummy. Blocks are the caching granularity.
+Supports the depth-pruning search (evo_drop_search.py, units are attention / MLP sub-blocks whose forward
+is swapped for a dummy) and, through src/fast_search.py, the quantization and unstructured-sparsity
+searches (units are linear layers whose weights are swapped). Blocks are the caching granularity.
 """
 
 from typing import Dict, List, Optional
@@ -42,6 +43,9 @@ class PrefixCache:
         self.peak_cache_bytes = 0
         self.record_chunks = False  # if True, per-sequence lists of (chunk KL, tokens) go to last_chunks
         self.last_chunks = None
+        # Where block inputs are stored. None = the model's device. "cpu" keeps GPU memory flat for stages whose
+        # cache would not fit (quantization / sparsity final stages); values are unchanged, only copied.
+        self.store_device = None
 
     def clear(self):
         self.entries = None
@@ -69,11 +73,14 @@ class PrefixCache:
     def _run(self, hidden_states, layer_kwargs, start: int, store: Optional[list] = None):
         for k in range(start, self.num_layers):
             if store is not None:
-                store[k] = hidden_states
+                store[k] = hidden_states if self.store_device is None else hidden_states.to(self.store_device)
             hidden_states = self.layers[k](hidden_states, **layer_kwargs)[0]
         # Same tail as MistralForCausalLM / LlamaForCausalLM.forward
         hidden_states = self.model.model.norm(hidden_states)
         return self.model.lm_head(hidden_states).float()
+
+    def _fetch(self, t: torch.Tensor) -> torch.Tensor:
+        return t if t.device == self.device else t.to(self.device, non_blocking=True)
 
     @torch.no_grad()
     def build(self, minibatch: List[torch.Tensor], target_logits: Optional[List[torch.Tensor]] = None):
@@ -110,7 +117,7 @@ class PrefixCache:
         self.last_chunks = [] if self.record_chunks else None
         for i, (store, layer_kwargs) in enumerate(self.entries):
             torch.cuda.empty_cache()
-            lm_logits = self._run(store[start], layer_kwargs, start)
+            lm_logits = self._run(self._fetch(store[start]), layer_kwargs, start)
             chunk_log = None
             if self.last_chunks is not None:
                 chunk_log = []
@@ -147,7 +154,7 @@ class PrefixCache:
         """Mean KL of the loaded config on document i, starting the forward at block `start`."""
         torch.cuda.empty_cache()
         store, layer_kwargs = self.entries[i]
-        lm_logits = self._run(store[start], layer_kwargs, start)
+        lm_logits = self._run(self._fetch(store[start]), layer_kwargs, start)
         # float(): a 1-token document has nothing to predict and kl_accumulate leaves the int 0 untouched
         return float(kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0])
 

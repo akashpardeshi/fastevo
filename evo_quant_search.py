@@ -3,6 +3,8 @@ import random
 import copy
 import os
 import math
+import json
+import time
 from tqdm import trange
 from typing import List, Tuple, Sequence, Optional, Union
 
@@ -21,6 +23,13 @@ from src.data_utils import get_data
 from src.common_utils import fix_seed
 from src.metrics import compute_perplexity, compute_kl_div, compute_sparse_kl_div
 from src.model_utils import layer_order_fn, group_layers
+from src.metrics import FAST_TRANSFER
+from src.prefix_cache import PrefixCache
+from src.weight_cache import WeightCache
+from src import fast_search
+from src.fast_search import Space, StageCache, SEARCH_STATS, add_fastevo_args, check_fastevo_args
+
+WEIGHT_CACHE = {"cache": None}  # FastEvo --weight_cache_gb
 
 
 def load_layers(
@@ -35,9 +44,11 @@ def load_layers(
         for layer_name, new_level, old_level in zip(grouped_layer_names[i], new_state[i], model.state[i]):
             if new_level != old_level:
                 layer = model.get_submodule(layer_name)
-                layer.weight.data = torch.load(
-                    os.path.join(quant_weights_path, layer_name, f"{new_level}.pth"), map_location=layer.weight.device
-                ).to(layer.weight.dtype)
+                path = os.path.join(quant_weights_path, layer_name, f"{new_level}.pth")
+                if WEIGHT_CACHE["cache"] is not None:
+                    WEIGHT_CACHE["cache"].load_into(layer.weight, path)
+                else:
+                    layer.weight.data = torch.load(path, map_location=layer.weight.device).to(layer.weight.dtype)
     # Update model state
     model.state = new_state
 
@@ -212,7 +223,9 @@ def parse_args():
         help="Attention implementation: eager, sdpa, or flash_attention_2",
     )
     parser.add_argument("--use_fast_tokenizer", action="store_true", help="Whether to use fast tokenizer.")
+    add_fastevo_args(parser)
     args = parser.parse_args()
+    check_fastevo_args(args)
     return args
 
 
@@ -226,6 +239,8 @@ def main():
         assert args.initial_tokens is not None, "Need initial_tokens for non-integer initial level"
     # Fix seed
     fix_seed(args.seed)
+    if args.weight_cache_gb > 0:
+        WEIGHT_CACHE["cache"] = WeightCache(args.weight_cache_gb)
     # Init W&B logger
     if args.log_wandb:
         assert has_wandb, "`wandb` not installed, try pip install `wandb`"
@@ -354,6 +369,36 @@ def main():
         parent = candidates[0]
 
 
+    # ---------------- FastEvo (Route 1) setup ----------------
+    if args.fast_eval:
+        FAST_TRANSFER["enabled"] = True
+        target_logits = [t.pin_memory() for t in target_logits]
+    space = Space(model, [n for g in grouped_layer_names for n in g], lambda c: load_layers(model, grouped_layer_names, c, args.quant_weights_path), flatten=lambda c: [x for g in c for x in g])
+    fast_selection = args.prefix_cache
+    prefix_cache = PrefixCache(model) if args.prefix_cache else None
+    stage_caches = None
+    if args.refresh_every > 1:
+        hidden = model.config.hidden_size
+        stage_caches = []
+        for num_tokens in args.tokens_per_selection:
+            gb = num_tokens * space.num_layers * hidden * 2 / 1e9
+            stage_caches.append(StageCache(model, "cpu" if gb > args.gpu_cache_gb else None))
+    race = (args.race_z, args.race_min_docs) if args.race_z is not None else None
+    halving = (args.halve_keep, args.halve_min_tokens) if args.halve_keep is not None else None
+    log_file = open(args.log_jsonl, "w") if args.log_jsonl else None
+
+    def write_record(rec):
+        if log_file is not None:
+            if WEIGHT_CACHE["cache"] is not None:
+                rec.update(WEIGHT_CACHE["cache"].stats())
+            log_file.write(json.dumps(rec) + "\n")
+            log_file.flush()
+
+    write_record({"event": "setup", "args": {k: str(v) for k, v in vars(args).items()}})
+    STAGE_TIME = {}
+    torch.cuda.synchronize()
+    t_search_start = time.perf_counter()
+    eval_time = 0.0
     log_dict = {}
     for generation in range(args.generations):
         parent_bits = 0
@@ -370,9 +415,14 @@ def main():
         print(f"Train fitness: {train_fitness:.4e}")
 
         load_layers(model, grouped_layer_names, parent, args.quant_weights_path)
+        search_time = time.perf_counter() - t_search_start - eval_time
+        write_record({"event": "generation", "gen": generation, "search_time_s": search_time, "eval_time_s": eval_time,
+                      "train_fitness": train_fitness, **SEARCH_STATS, **STAGE_TIME,
+                      "peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9})
+        t_eval = time.perf_counter()
 
         # Evaluate current search point
-        if generation % args.eval_every == 0:
+        if generation % args.eval_every == 0 and not args.no_eval:
             for eval_dataset_name, eval_dataset in zip(args.eval_datasets, eval_datasets):
                 ppl_eval = compute_perplexity(model, eval_dataset)
                 print(f"{eval_dataset_name}: {ppl_eval:.2f}")
@@ -380,6 +430,7 @@ def main():
             ppl_train = compute_perplexity(model, calibration_data)
             print(f"ppl_train: {ppl_train:.2f}")
             log_dict["ppl_train"] = ppl_train
+        eval_time += time.perf_counter() - t_eval
         if args.log_wandb:
             wandb.log(log_dict)
 
@@ -482,29 +533,50 @@ def main():
                 continue
             offspring_list.append(offspring)
 
+        stage_counter = 0
         for num_survive, num_tokens in zip(args.survivors_per_selection, args.tokens_per_selection):
             if num_survive == args.survivors_per_selection[-1]:
                 if parent not in offspring_list:  # Elitist EA
                     offspring_list.append(parent)
-            offspring_list, train_fitnesses = selection(
-                model=model,
-                grouped_layer_names=grouped_layer_names,
-                quant_weights_path=args.quant_weights_path,
-                candidates=offspring_list,
-                num_survive=num_survive,
-                calibration_data=calibration_data,
-                num_tokens=num_tokens,
-                fitness_fn=args.fitness_fn,
-                target_logits=target_logits,
-            )
+            stage_idx = stage_counter
+            stage_counter += 1
+            t_stage = time.perf_counter()
+            if fast_selection:
+                stage_cache = None
+                if stage_caches is not None:
+                    stage_cache = stage_caches[stage_idx]
+                    if generation % args.refresh_every == 0:
+                        stage_cache.refresh(calibration_data, target_logits, num_tokens)
+                        SEARCH_STATS["refresh_resamples"] += 1
+                offspring_list, train_fitnesses = fast_search.selection(
+                    space, offspring_list, num_survive, calibration_data, num_tokens, target_logits,
+                    prefix_cache=prefix_cache, reference=parent, race=race,
+                    halving=halving if stage_idx == 0 else None, stage_cache=stage_cache,
+                )
+            else:
+                offspring_list, train_fitnesses = selection(
+                    model=model,
+                    grouped_layer_names=grouped_layer_names,
+                    quant_weights_path=args.quant_weights_path,
+                    candidates=offspring_list,
+                    num_survive=num_survive,
+                    calibration_data=calibration_data,
+                    num_tokens=num_tokens,
+                    fitness_fn=args.fitness_fn,
+                    target_logits=target_logits,
+                )
+            STAGE_TIME[f"stage{stage_idx + 1}_time_s"] = STAGE_TIME.get(f"stage{stage_idx + 1}_time_s", 0.0) + time.perf_counter() - t_stage
         # In the end we have lists with a single element (only 1 survivor in last selection step)
         train_fitness = train_fitnesses[0]
         parent = offspring_list[0]
         print(f"Train fitnesses: {train_fitness:.2e}")
         log_dict["train_fitness"] = train_fitness
+    final_search_time = time.perf_counter() - t_search_start - eval_time
+    # FastEvo fix: evaluate the selected configuration (upstream evaluated the last candidate loaded)
+    load_layers(model, grouped_layer_names, parent, args.quant_weights_path)
     # Save final configuration
     configuration_name = f"evo-{args.fitness_fn}-configuration-{args.target_bitwidth}.txt"
-    with open(os.path.join(args.quant_weights_path, configuration_name), "w") as f:
+    with open(args.save_config or os.path.join(args.quant_weights_path, configuration_name), "w") as f:
         for i in range(num_groups):
             f.write(
                 "\n".join([f"{layer_name}: {level}" for layer_name, level in zip(grouped_layer_names[i], parent[i])])
@@ -523,8 +595,12 @@ def main():
     ppl_train = compute_perplexity(model, calibration_data)
     print(f"ppl_train: {ppl_train:.2f}")
     log_dict["ppl_train"] = ppl_train
+    log_dict["full_train_ppl"] = ppl_train
     if args.log_wandb:
         wandb.log(log_dict)
+    write_record({"event": "final", "gen": args.generations, "search_time_s": final_search_time,
+                  "train_fitness": train_fitness, **SEARCH_STATS, **STAGE_TIME, **log_dict,
+                  "peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9, "parent": parent})
 
 
 if __name__ == "__main__":
