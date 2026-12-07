@@ -240,7 +240,7 @@ def main():
     # Fix seed
     fix_seed(args.seed)
     if args.weight_cache_gb > 0:
-        WEIGHT_CACHE["cache"] = WeightCache(args.weight_cache_gb)
+        WEIGHT_CACHE["cache"] = WeightCache(args.weight_cache_gb, pin=False, gpu_gb=args.weight_gpu_gb)
     # Init W&B logger
     if args.log_wandb:
         assert has_wandb, "`wandb` not installed, try pip install `wandb`"
@@ -371,18 +371,20 @@ def main():
 
     # ---------------- FastEvo (Route 1) setup ----------------
     if args.fast_eval:
+        # No CPU-side torch.cat per evaluation. Unlike the depth search, the targets are not pinned: 512K
+        # calibration tokens of logits are 34 GB, and pinned buffers are rounded up to powers of two.
         FAST_TRANSFER["enabled"] = True
-        target_logits = [t.pin_memory() for t in target_logits]
+    FAST_TRANSFER["skip_empty_cache"] = args.no_empty_cache
+    fast_search.DUMP["path"] = args.dump_doc_kl
     space = Space(model, [n for g in grouped_layer_names for n in g], lambda c: load_layers(model, grouped_layer_names, c, args.quant_weights_path), flatten=lambda c: [x for g in c for x in g])
+    space.gpu_cache_gb = args.gpu_cache_gb
     fast_selection = args.prefix_cache
     prefix_cache = PrefixCache(model) if args.prefix_cache else None
     stage_caches = None
     if args.refresh_every > 1:
-        hidden = model.config.hidden_size
         stage_caches = []
         for num_tokens in args.tokens_per_selection:
-            gb = num_tokens * space.num_layers * hidden * 2 / 1e9
-            stage_caches.append(StageCache(model, "cpu" if gb > args.gpu_cache_gb else None))
+            stage_caches.append(StageCache(model, space.cache_device(num_tokens)))
     race = (args.race_z, args.race_min_docs) if args.race_z is not None else None
     halving = (args.halve_keep, args.halve_min_tokens) if args.halve_keep is not None else None
     log_file = open(args.log_jsonl, "w") if args.log_jsonl else None
@@ -550,7 +552,9 @@ def main():
                         SEARCH_STATS["refresh_resamples"] += 1
                 offspring_list, train_fitnesses = fast_search.selection(
                     space, offspring_list, num_survive, calibration_data, num_tokens, target_logits,
-                    prefix_cache=prefix_cache, reference=parent, race=race,
+                    prefix_cache=prefix_cache, reference=parent,
+                    race=race if stage_idx + 1 in (args.race_stages or range(2, 100)) else None,
+                    race_rule=args.race_rule,
                     halving=halving if stage_idx == 0 else None, stage_cache=stage_cache,
                 )
             else:

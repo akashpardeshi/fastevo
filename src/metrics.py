@@ -40,7 +40,14 @@ def compute_perplexity(model, data, batch_size: int = 1):
 
 # FastEvo --fast_eval: move target logits to GPU without the CPU-side torch.cat copy, from pinned memory.
 # Values are identical; only the transfer changes. Shared by compute_kl_div and the prefix cache.
-FAST_TRANSFER = {"enabled": False}
+FAST_TRANSFER = {"enabled": False, "skip_empty_cache": False}
+
+
+def maybe_empty_cache():
+    """torch.cuda.empty_cache() unless FastEvo turned it off (it only returns cached blocks to the driver;
+    with expandable segments skipping it changes no values, it only avoids re-allocating every document)."""
+    if not FAST_TRANSFER["skip_empty_cache"]:
+        torch.cuda.empty_cache()
 
 
 def targets_to_device(target_logits, i, j, device):
@@ -60,7 +67,7 @@ def kl_accumulate(lm_logits, targets, state, chunk_log=None):
     shift_targets = targets[:, :-1, :]
 
     #Squeeze on GPU
-    torch.cuda.empty_cache()
+    maybe_empty_cache()
     for i in range(0, shift_logits.shape[1], 1024):
         j = min(i + 1024, shift_logits.shape[1])
         shift_logits_batch = shift_logits[:, i:j, :]

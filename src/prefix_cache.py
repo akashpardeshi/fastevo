@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from src.metrics import kl_accumulate, targets_to_device
+from src.metrics import kl_accumulate, maybe_empty_cache, targets_to_device
 from src.model_utils import get_layers
 
 
@@ -90,7 +90,7 @@ class PrefixCache:
         state = (0, 0)
         self.last_chunks = [] if self.record_chunks and target_logits is not None else None
         for i, input_ids in enumerate(minibatch):
-            torch.cuda.empty_cache()
+            maybe_empty_cache()
             hidden_states, layer_kwargs = self._layer0_inputs(input_ids.to(self.device))
             store = [None] * self.num_layers
             lm_logits = self._run(hidden_states, layer_kwargs, 0, store)
@@ -116,7 +116,7 @@ class PrefixCache:
         state = (0, 0)
         self.last_chunks = [] if self.record_chunks else None
         for i, (store, layer_kwargs) in enumerate(self.entries):
-            torch.cuda.empty_cache()
+            maybe_empty_cache()
             lm_logits = self._run(self._fetch(store[start]), layer_kwargs, start)
             chunk_log = None
             if self.last_chunks is not None:
@@ -137,9 +137,10 @@ class PrefixCache:
         self.peak_cache_bytes = max(self.peak_cache_bytes, cache_bytes)
 
     @torch.no_grad()
-    def build_one(self, input_ids: torch.Tensor, target_logits: List[torch.Tensor], i: int) -> float:
-        """Run the loaded reference config on document i, cache its block inputs, return its mean KL."""
-        torch.cuda.empty_cache()
+    def build_one(self, input_ids: torch.Tensor, target_logits: List[torch.Tensor], i: int, target=None) -> float:
+        """Run the loaded reference config on document i, cache its block inputs, return its mean KL.
+        `target`: document i's target logits already on the GPU (fetched once and shared by all candidates)."""
+        maybe_empty_cache()
         hidden_states, layer_kwargs = self._layer0_inputs(input_ids.to(self.device))
         store = [None] * self.num_layers
         lm_logits = self._run(hidden_states, layer_kwargs, 0, store)
@@ -147,16 +148,20 @@ class PrefixCache:
         self.entries.append((store, layer_kwargs))
         self._track_peak()
         # float(): a 1-token document has nothing to predict and kl_accumulate leaves the int 0 untouched
-        return float(kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0])
+        if target is None:
+            target = targets_to_device(target_logits, i, i + 1, self.device)
+        return float(kl_accumulate(lm_logits, target, (0, 0))[0])
 
     @torch.no_grad()
-    def kl_one(self, start: int, i: int, target_logits: List[torch.Tensor]) -> float:
+    def kl_one(self, start: int, i: int, target_logits: List[torch.Tensor], target=None) -> float:
         """Mean KL of the loaded config on document i, starting the forward at block `start`."""
-        torch.cuda.empty_cache()
+        maybe_empty_cache()
         store, layer_kwargs = self.entries[i]
         lm_logits = self._run(self._fetch(store[start]), layer_kwargs, start)
         # float(): a 1-token document has nothing to predict and kl_accumulate leaves the int 0 untouched
-        return float(kl_accumulate(lm_logits, targets_to_device(target_logits, i, i + 1, self.device), (0, 0))[0])
+        if target is None:
+            target = targets_to_device(target_logits, i, i + 1, self.device)
+        return float(kl_accumulate(lm_logits, target, (0, 0))[0])
 
     def release(self, i: int):
         """Free document i's cached activations once every candidate is done with it."""
