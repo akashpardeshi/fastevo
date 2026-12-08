@@ -387,7 +387,8 @@ def main():
             stage_caches.append(StageCache(model, space.cache_device(num_tokens)))
     race = (args.race_z, args.race_min_docs) if args.race_z is not None else None
     halving = (args.halve_keep, args.halve_min_tokens) if args.halve_keep is not None else None
-    log_file = open(args.log_jsonl, "w") if args.log_jsonl else None
+    resume = fast_search.load_checkpoint(args.checkpoint)
+    log_file = fast_search.open_log(args.log_jsonl, resume)
 
     def write_record(rec):
         if log_file is not None:
@@ -396,13 +397,24 @@ def main():
             log_file.write(json.dumps(rec) + "\n")
             log_file.flush()
 
-    write_record({"event": "setup", "args": {k: str(v) for k, v in vars(args).items()}})
+    write_record({"event": "setup" if resume is None else "resume", "args": {k: str(v) for k, v in vars(args).items()}})
     STAGE_TIME = {}
     torch.cuda.synchronize()
     t_search_start = time.perf_counter()
     eval_time = 0.0
     log_dict = {}
-    for generation in range(args.generations):
+    start_gen = 0
+    if resume is not None:  # continue exactly where the checkpointed generation started
+        start_gen = resume["generation"]
+        parent, train_fitness = resume["parent"], resume["train_fitness"]
+        SEARCH_STATS.update(resume["search_stats"])
+        STAGE_TIME.update(resume["stage_time"])
+        log_dict.update(resume["log_dict"])
+        eval_time = resume["eval_time"]
+        t_search_start = time.perf_counter() - resume["search_time"] - eval_time
+        fast_search.set_rng_state(resume["rng"])
+        print(f"Resumed from {args.checkpoint} at generation {start_gen}")
+    for generation in range(start_gen, args.generations):
         parent_bits = 0
         for group_id in range(len(grouped_layer_names)):
             for i, layer_name in enumerate(grouped_layer_names[group_id]):
@@ -418,6 +430,11 @@ def main():
 
         load_layers(model, grouped_layer_names, parent, args.quant_weights_path)
         search_time = time.perf_counter() - t_search_start - eval_time
+        if args.checkpoint:
+            fast_search.save_checkpoint(args.checkpoint, {
+                "generation": generation, "parent": parent, "train_fitness": train_fitness,
+                "search_stats": dict(SEARCH_STATS), "stage_time": dict(STAGE_TIME), "log_dict": dict(log_dict),
+                "search_time": search_time, "eval_time": eval_time, "rng": fast_search.rng_state()})
         write_record({"event": "generation", "gen": generation, "search_time_s": search_time, "eval_time_s": eval_time,
                       "train_fitness": train_fitness, **SEARCH_STATS, **STAGE_TIME,
                       "peak_gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9})
@@ -547,7 +564,7 @@ def main():
                 stage_cache = None
                 if stage_caches is not None:
                     stage_cache = stage_caches[stage_idx]
-                    if generation % args.refresh_every == 0:
+                    if generation % args.refresh_every == 0 or stage_cache.minibatch is None:  # (resume)
                         stage_cache.refresh(calibration_data, target_logits, num_tokens)
                         SEARCH_STATS["refresh_resamples"] += 1
                 offspring_list, train_fitnesses = fast_search.selection(

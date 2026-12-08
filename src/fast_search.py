@@ -15,6 +15,7 @@ name looks like "model.layers.{i}.self_attn.q_proj"; its decoder block i is the 
 
 import copy
 import math
+import os
 import random
 from typing import Callable, List, Optional
 
@@ -41,6 +42,48 @@ SEARCH_STATS = {
     "halving_dropped": 0,
     "halving_cuts": 0,
 }
+
+
+def rng_state() -> dict:
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all()}
+
+
+def set_rng_state(s: dict):
+    random.setstate(s["python"])
+    np.random.set_state(s["numpy"])
+    torch.set_rng_state(s["torch"])
+    torch.cuda.set_rng_state_all(s["cuda"])
+
+
+def save_checkpoint(path: str, state: dict):
+    """Search state at the top of a generation (atomic: a crash mid-write keeps the previous one)."""
+    torch.save(state, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def load_checkpoint(path: Optional[str]) -> Optional[dict]:
+    if not path or not os.path.exists(path):
+        return None
+    return torch.load(path, weights_only=False)
+
+
+def open_log(path: Optional[str], resume: Optional[dict]):
+    """Open the JSONL log. On resume keep the records of generations before the checkpoint and append."""
+    if not path:
+        return None
+    if resume is None or not os.path.exists(path):
+        return open(path, "w")
+    import json
+    keep = []
+    for line in open(path):
+        rec = json.loads(line)
+        if rec.get("event") in ("generation", "final") and rec.get("gen", 0) >= resume["generation"]:
+            continue
+        keep.append(line)
+    f = open(path, "w")
+    f.writelines(keep)
+    return f
 
 
 def block_index(layer_name: str) -> int:
@@ -415,6 +458,8 @@ def add_fastevo_args(parser):
     g.add_argument("--halve_keep", type=int, default=None, help="First stage: keep this many after the cut.")
     g.add_argument("--halve_min_tokens", type=int, default=1024)
     g.add_argument("--log_jsonl", type=str, default=None, help="Per-generation timing / stats log.")
+    g.add_argument("--checkpoint", type=str, default=None,
+                   help="Save the search state every generation here and resume from it if it exists.")
     g.add_argument("--no_eval", action="store_true", help="Skip test-set evaluation during the search.")
     g.add_argument("--save_config", type=str, default=None, help="Where to write the final configuration.")
     return g

@@ -2,7 +2,7 @@
 # EvoPress quantization / unstructured-sparsity search with FastEvo instrumentation (RTX 5090).
 #   [RUN_TAG=tag] [GENERATIONS=n] scripts/run_compress_search.sh {quant|prune} SEED [extra FastEvo flags...]
 # Search settings are EvoPress's defaults (run_quant_search.sh / run_prune_search.sh); test-set evaluation
-# only at the end. Output: runs/<type>/<RUN_TAG>/seed_<SEED>/{log.jsonl,stdout.log,config.txt}
+# only at the end. Output: runs/<type>/<RUN_TAG>/seed_<SEED>/{log.jsonl,stdout.log,config.txt,checkpoint.pt}
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TYPE=$1; SEED=$2; shift 2
@@ -29,4 +29,18 @@ else
     echo "unknown type $TYPE"; exit 2
 fi
 echo "type=$TYPE tag=$RUN_TAG seed=$SEED generations=$GENERATIONS extra=$* -> $OUT_DIR"
-TQDM_DISABLE=1 ../.venv/bin/python "${ARGS[@]}" "${COMMON[@]}" "$@" > "$OUT_DIR/stdout.log" 2>&1
+# Checkpoint every generation. After a crash (this GPU sometimes hangs, Xid 8) rerun and resume from it, up
+# to MAX_RETRIES times. A rerun of an existing OUT_DIR with a checkpoint.pt also resumes.
+MAX_RETRIES=${MAX_RETRIES:-3}
+attempt=0
+while true; do
+    rc=0
+    TQDM_DISABLE=1 ../.venv/bin/python "${ARGS[@]}" "${COMMON[@]}" --checkpoint "$OUT_DIR/checkpoint.pt" "$@" \
+        >> "$OUT_DIR/stdout.log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$attempt" -ge "$MAX_RETRIES" ] || [ ! -f "$OUT_DIR/checkpoint.pt" ]; then
+        exit "$rc"
+    fi
+    attempt=$((attempt + 1))
+    echo "$(date -Is) rc=$rc, resuming from checkpoint (retry $attempt/$MAX_RETRIES)" | tee -a "$OUT_DIR/stdout.log"
+    sleep 30
+done
